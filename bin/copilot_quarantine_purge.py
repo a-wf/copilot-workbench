@@ -84,9 +84,9 @@ Locks (never held while waiting for you; all bounded waits):
             exclude each other; `apply` records each moved entry's final
             manifest state under it, so a settled manifest cannot change.
   reports   the existing quarantine .transaction.lock, which `apply` and
-            `restore` hold for their whole run. The reconcile/run/capacity
-            locks guard the canonical report and publication paths, which a
-            purge never touches (no live folder or lock is created), and
+            `restore` hold for their whole run. The run lock guards the
+            canonical report paths, which a purge never touches (no live
+            folder or lock is created), and
             producers never write into the quarantine, so they are not
             needed; a stale holder of a quarantined run's .lock is caught by
             the open-file check.

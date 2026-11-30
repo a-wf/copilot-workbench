@@ -64,8 +64,10 @@ assert_true() {
 }
 
 # --- Fixture: a local, filesystem-only bare "remote" + working checkout.
-# No network access anywhere in this file.
-WORK="$(mktemp -d)"
+# No network access anywhere in this file. Use the physical temp parent for
+# reproducible fixture paths on systems with a symlinked temp directory.
+TMP_PARENT="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"
+WORK="$(mktemp -d "$TMP_PARENT/copilot-toolkit-update-test.XXXXXX")"
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 

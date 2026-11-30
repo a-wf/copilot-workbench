@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # uninstall.sh — remove copilot-cli-toolkit-managed files/symlinks.
 #
-# Only removes paths this toolkit's installer actually created (tracked in
-# ~/.copilot-cli-toolkit/install-manifest.txt). It NEVER deletes:
+# Only removes paths it can positively identify as this toolkit's current
+# install (listed in ~/.copilot-cli-toolkit/install-manifest.txt AND part of
+# the current managed inventory AND, on disk, an exact symlink to this
+# checkout's source or a byte-identical copy of it). Anything else the
+# manifest lists — unknown, retired or older-version paths, modified copies,
+# symlinks elsewhere, paths behind a symlinked folder — is left in place with
+# a diagnostic and stays listed. It NEVER deletes:
 #   - Task usage reports (~/Desktop/CopilotTaskReports or
 #     $COPILOT_TASK_REPORTS_DIR)
 #   - Task/session ingest state (~/.copilot/task-reports/tasks,
@@ -35,136 +40,78 @@
 #     remove the tool's own overrides safely (your own pins are kept).
 #   - Per-launch session reports (~/.copilot/session-reports or
 #     $COPILOT_SESSION_REPORTS_DIR), including each launch's private raw/
-#     folder (RTK's own history DB/tee/recall and Copilot usage files).
+#     folder (Copilot usage files).
+#   - Install-time backups (~/.copilot-cli-toolkit/backups/ and
+#     backup-manifest.txt) — never deleted; with --restore-backups a backup
+#     is moved back to its original place (consumed), nothing else.
 #   - Any other user data.
 #
-# The session-local RTK hook plugin files (copilot-s-rtk-plugin/ next to
-# copilot-s) are manifest-managed and removed like any other tool file; its
-# directories are then removed only if they are left empty.
+# Safety and recovery (implemented in scripts/toolkit_uninstall.py; needs
+# python3, like the tools themselves):
+#   - Paths are opened from "/" one folder at a time without following
+#     symlinks. Each verified entry's identity is recorded when the plan is
+#     made; at removal it must still have it, is renamed (atomic no-replace)
+#     to a random name in its own folder, verified again there and then
+#     deleted — anything else that was moved is put back, or kept under the
+#     random name and reported.
+#   - A journal (~/.copilot-cli-toolkit/uninstall-journal.json, 0600)
+#     records the plan and the restore choice BEFORE anything is changed,
+#     and every step after it. If a run is interrupted or a restore fails,
+#     running this script again resumes the journal (cross-checked against
+#     the install manifest, this checkout and backup-manifest.txt; any
+#     mismatch refuses): nothing already removed or restored is removed or
+#     overwritten again, and a new file at a removed path — even with the
+#     same content — is left alone.
+#   - Install and uninstall share an exclusive lock
+#     (~/.copilot-cli-toolkit/.uninstall.lock), re-checked before every
+#     change; scripts/install.sh also refuses to run while a journal is
+#     pending.
+#   - --restore-backups restores the most recent backup of each REMOVED (or
+#     already missing) managed path by moving the backup itself back (atomic
+#     no-replace rename; nothing is written or copied, the backup is
+#     consumed). Its identity is recorded before the move and verified after
+#     it; anything unexpected is moved back or reported, never deleted.
+#     Nothing is moved — and the backup is kept — if anything is already at
+#     the destination (even a dangling symlink), the backup is on another
+#     filesystem than the destination, or the backup is missing, changed,
+#     misplaced, a folder or a special file: restore those by hand.
+#   - When done, the install manifest keeps only the entries left in place
+#     (or is removed) and the journal is removed.
+#   - Residual risks (accepted; POSIX offers no way to close them): another
+#     process running as you could replace the random-named entry between
+#     its last check and the delete (it would then be deleted), or replace
+#     the lock file so a second install/uninstall locks the replacement (the
+#     re-checks stop this run at its next step, not before).
 #
-# Two retired paths are handled by scripts/install.sh instead of here:
-#   - A stale pre-2.0 copilot-jira-report.py helper.
-#   - The retired agents/fixer.agent.md agent (removed from this repo when
-#     the fixer role was folded into coder/senior-coder).
-# Both cleanups are install/update-time migration concerns, not uninstall
-# concerns: they run when scripts/install.sh (or scripts/update.sh, which
-# calls it) re-installs from a newer checkout and finds a toolkit-managed
-# path on disk that no longer has a corresponding source file. This script
-# needs no Jira- or fixer-specific logic of its own — it simply removes
-# whatever the current manifest lists.
+# Retired paths (e.g. a stale pre-2.0 copilot-jira-report.py helper or the
+# retired agents/fixer.agent.md agent) are handled by scripts/install.sh when
+# it re-installs from a newer checkout; here they are simply not part of the
+# current inventory, so they are left in place with a diagnostic.
 #
 # Usage:
 #   scripts/uninstall.sh [--dry-run] [--restore-backups]
 #
-#   --dry-run          Print what would happen without changing anything.
-#   --restore-backups  After removing toolkit files, restore the most
-#                       recent backed-up pre-existing file at each path
-#                       (from ~/.copilot-cli-toolkit/backups/), if any.
+#   --dry-run          Print what would happen without changing anything
+#                       (writes nothing, not even the journal).
+#   --restore-backups  After removing toolkit files, move the most recent
+#                       backed-up pre-existing file of each removed path
+#                       (from ~/.copilot-cli-toolkit/backups/) back into an
+#                       empty destination on the same filesystem.
 set -euo pipefail
 
-DRY_RUN=false
-RESTORE=false
-STATE_DIR="$HOME/.copilot-cli-toolkit"
-MANIFEST_FILE="$STATE_DIR/install-manifest.txt"
-BACKUP_MANIFEST="$STATE_DIR/backup-manifest.txt"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Same logical path computation as scripts/install.sh, so symlink targets it
+# recorded compare exactly.
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-BOLD='\033[1m'
-GREEN='\033[32m'
-YELLOW='\033[33m'
-DIM='\033[2m'
-RESET='\033[0m'
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --dry-run) DRY_RUN=true; shift ;;
-    --restore-backups) RESTORE=true; shift ;;
+for arg in "$@"; do
+  case "$arg" in
     -h|--help) awk 'NR==1{next} /^#/{sub(/^# ?/, ""); print; next} {exit}' "$0"; exit 0 ;;
-    *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
 
-log() { echo -e "$*"; }
-
-if [[ ! -f "$MANIFEST_FILE" ]]; then
-  log "${YELLOW}No install manifest found at $MANIFEST_FILE — nothing to uninstall.${RESET}"
-  exit 0
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "uninstall: python3 is required (it is also required by the toolkit itself); nothing was changed." >&2
+  exit 1
 fi
-
-log "${BOLD}copilot-cli-toolkit uninstaller${RESET}$($DRY_RUN && echo " (dry-run)")"
-log ""
-
-# Most-recent-backup lookup for a given original destination path.
-latest_backup_for() {
-  local dest="$1"
-  [[ -f "$BACKUP_MANIFEST" ]] || return 1
-  # backup-manifest.txt lines are "timestamp|original_dest|backup_path",
-  # appended in chronological order — last matching line wins.
-  awk -F'|' -v d="$dest" '$2 == d { line = $0 } END { if (line) print line }' "$BACKUP_MANIFEST"
-}
-
-removed_count=0
-rtk_plugin_roots=()
-while IFS= read -r path; do
-  [[ -z "$path" ]] && continue
-  case "$path" in
-    */copilot-s-rtk-plugin/*)
-      rtk_plugin_roots+=("${path%%/copilot-s-rtk-plugin/*}/copilot-s-rtk-plugin")
-      ;;
-  esac
-  if [[ -L "$path" || -e "$path" ]]; then
-    if $DRY_RUN; then
-      log "${DIM}[dry-run]${RESET} rm $path"
-    else
-      rm -f "$path"
-      log "  ${GREEN}removed${RESET} $path"
-    fi
-    removed_count=$((removed_count + 1))
-  fi
-
-  if $RESTORE; then
-    match="$(latest_backup_for "$path" || true)"
-    if [[ -n "$match" ]]; then
-      backup_path="$(echo "$match" | awk -F'|' '{print $3}')"
-      if [[ -e "$backup_path" ]]; then
-        if $DRY_RUN; then
-          log "${DIM}[dry-run]${RESET} restore backup $backup_path -> $path"
-        else
-          mkdir -p "$(dirname "$path")"
-          cp -a "$backup_path" "$path"
-          log "  ${GREEN}restored${RESET} $path from backup ($backup_path)"
-        fi
-      fi
-    fi
-  fi
-done < "$MANIFEST_FILE"
-
-# Remove the RTK hook plugin's directories only if they are now empty
-# (rmdir never deletes anything a user put there). Skipped when backups
-# were restored into them.
-if [[ ${#rtk_plugin_roots[@]} -gt 0 ]] && ! $RESTORE; then
-  for root in "${rtk_plugin_roots[@]}"; do
-    for dir in "$root/hooks" "$root/.claude-plugin" "$root"; do
-      [[ -d "$dir" && ! -L "$dir" ]] || continue
-      if $DRY_RUN; then
-        log "${DIM}[dry-run]${RESET} rmdir $dir (only if empty)"
-      elif rmdir "$dir" 2>/dev/null; then
-        log "  ${GREEN}removed${RESET} empty directory $dir"
-      fi
-    done
-  done
-fi
-
-log ""
-if $DRY_RUN; then
-  log "${YELLOW}Dry run complete — no changes were made.${RESET}"
-else
-  log "${GREEN}Uninstall complete.${RESET} Removed $removed_count toolkit-managed path(s)."
-  rm -f "$MANIFEST_FILE"
-  log "Note: Task reports, task state, session state, per-launch session reports (incl. their private raw folders), quarantined sessions and run reports (incl. their purge journals), and your pricing config were left untouched. Quarantines are never purged by uninstall."
-  if [[ -f "$HOME/.copilot/model-refresh/state.json" ]]; then
-    log "${YELLOW}Note:${RESET} subagent model-refresh state remains in $HOME/.copilot/model-refresh. If you applied overrides, restore them from the checkout with: python3 bin/copilot-model-refresh.py reset --yes"
-  fi
-  if ! $RESTORE; then
-    log "Backups of any pre-existing files (if created during install) remain at: $STATE_DIR/backups/"
-  fi
-fi
+exec python3 "$SCRIPT_DIR/toolkit_uninstall.py" --repo-root "$REPO_ROOT" "$@"

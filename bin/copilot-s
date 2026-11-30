@@ -3,7 +3,7 @@ set -eo pipefail
 
 # Copilot Session Manager
 # Global session tracking in ~/.copilot-sessions with per-directory filtering.
-# Format: session_id|name|timestamp|cwd
+# Format: session_id|name|timestamp|list_directory (defaults to workspace cwd)
 
 COPILOT_S_VERSION="2.0.0"
 
@@ -111,94 +111,14 @@ elif [[ -f "$SCRIPT_DIR/copilot-session-report.py" ]]; then
 else
   SESSION_REPORT_HELPER="$HOME/.local/bin/copilot-session-report.py"
 fi
-# --- Session-local RTK hook plugin (`--rtk` only) ---
-# Loaded for one launch via `copilot --plugin-dir`, never installed as a
-# Copilot plugin. Lives next to this script's real location (repo checkout
-# for symlink installs, the install prefix for --copy installs).
-if [[ -n "${COPILOT_S_RTK_PLUGIN_DIR:-}" ]]; then
-  RTK_PLUGIN_DIR="$COPILOT_S_RTK_PLUGIN_DIR"
-else
-  RTK_PLUGIN_DIR="$SCRIPT_DIR/copilot-s-rtk-plugin"
-fi
-# Launch mode: set only by --rtk on THIS invocation; never persisted.
-RTK_MODE=false
-# Display only — copilot-session-report.py enforces the exact RTK version.
-SUPPORTED_RTK_LABEL="1.2.0"
 # Per-launch report state (filled by start_run_report / run_copilot).
 RUN_REPORT_PENDING=false
 RUN_REPORT_DIR=""
 RUN_USAGE_FILE=""
-RTK_RUN_BIN=""
-RTK_ENV_KEYS=()
-RTK_ENV_VALS=()
 REPORT_EXIT_CODE=""
 REPORT_SESSION_ID=""
 REPORT_LAUNCHED_EPOCH=""
 REPORT_ENDED_EPOCH=""
-# RTK mode: PID of this launch's own background RTK publisher (empty when
-# none is running). Started right before `copilot`, stopped and reaped right
-# after it (always before the run is finalized).
-RTK_PUBLISHER_PID=""
-# RTK mode: caller-supplied extra plugin directories (raw operands, in
-# order) and whether Copilot may resolve relative ones against a session
-# directory other than $PWD (-C, --worktree, or any resume/session selector).
-CALLER_PLUGIN_DIRS=()
-CALLER_SESSION_CWD_UNCERTAIN=false
-# Directories the launched session may run in (project hook configurations
-# there are checked: RTK mode refuses, normal mode notes contamination), and
-# why it cannot be determined, if so (RTK mode then refuses to launch).
-SESSION_PROJECT_DIRS=()
-SESSION_PROJECT_UNKNOWN=""
-
-# Recorded working directory of an existing session (its workspace.yaml
-# `cwd:`), printed only if it is an absolute path; nothing otherwise.
-session_recorded_cwd() {
-  local sid="${1:-}" cwd=""
-  [[ "$sid" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 0
-  [[ -f "$SESSION_STATE_DIR/$sid/workspace.yaml" ]] || return 0
-  cwd=$(grep -m 1 '^cwd:' "$SESSION_STATE_DIR/$sid/workspace.yaml" 2>/dev/null | sed 's/^cwd: *//') || true
-  if [[ "$cwd" == /* ]]; then
-    echo "$cwd"
-  fi
-  return 0
-}
-
-# A session the caller resumes by id: Copilot switches to its recorded
-# directory, which must be known.
-note_resumed_session_dir() {
-  local dir
-  dir=$(session_recorded_cwd "${1:-}")
-  if [[ -n "$dir" ]]; then
-    SESSION_PROJECT_DIRS+=("$dir")
-  else
-    SESSION_PROJECT_UNKNOWN="resumed session ${1:-?} has no recorded directory copilot-s can read"
-  fi
-  return 0
-}
-
-# --session-id: an EXISTING session (its state directory exists in any
-# form) resumes in its recorded directory, which must then be readable and
-# absolute — otherwise the session directory is unknown (RTK mode refuses,
-# normal mode notes it). Only an id whose state directory is truly absent
-# starts a new session in the launch directory (already listed). An id that
-# is not a safe identifier cannot be checked and is unknown too.
-note_selected_session_dir() {
-  local sid="${1:-}" dir
-  if [[ ! "$sid" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-    SESSION_PROJECT_UNKNOWN="--session-id ${sid:-?} is not a session id copilot-s can check"
-    return 0
-  fi
-  if [[ ! -e "$SESSION_STATE_DIR/$sid" && ! -L "$SESSION_STATE_DIR/$sid" ]]; then
-    return 0
-  fi
-  dir=$(session_recorded_cwd "$sid")
-  if [[ -n "$dir" ]]; then
-    SESSION_PROJECT_DIRS+=("$dir")
-  else
-    SESSION_PROJECT_UNKNOWN="existing session $sid (--session-id) has no recorded directory copilot-s can read"
-  fi
-  return 0
-}
 # --- Subagent model refresh helper (menu option p) ---
 # Same resolution order as the task report helper above.
 if [[ -n "${COPILOT_MODEL_REFRESH_HELPER:-}" ]]; then
@@ -303,9 +223,6 @@ RED='\033[31m'
 RESET='\033[0m'
 
 cleanup() {
-  if [[ -n "${RTK_PUBLISHER_PID:-}" ]]; then
-    stop_rtk_publisher
-  fi
   registry_unlock
   if [[ -n "${FILTERED_FILE:-}" ]] && [[ -f "$FILTERED_FILE" ]]; then
     rm -f "$FILTERED_FILE"
@@ -315,7 +232,7 @@ trap cleanup EXIT
 
 # Replace $HOME with ~ for display
 short_path() {
-  echo "${1/#$HOME/\~}"
+  printf '%s\n' "${1/#"$HOME"/\~}"
 }
 
 # Format an ISO-ish "YYYY-MM-DDTHH:MM:SS[.fff]" timestamp for display.
@@ -496,24 +413,17 @@ update_task_report() {
   return 0
 }
 
-# --- Per-launch session reports (normal and --rtk launches) ---
-# start_run_report MODE-INDEPENDENT ARGS:
+# --- Per-launch session reports ---
+# start_run_report ARGS:
 #   $1 = resumed session id (empty for a new session)
 #   $2 = "true" if the caller's own options select a session
 #   $3 = "true" if the caller passed its own --usage-output-file
-# Normal mode: any failure is a warning and the launch continues without a
-# report. RTK mode: any failure (or a preflight refusal) stops BEFORE
-# `copilot` is launched — RTK mode never silently falls back to normal.
+# Any failure is a warning and the launch continues without a report.
 start_run_report() {
   local session_id="${1:-}" caller_selects="${2:-false}" caller_usage="${3:-false}"
-  local mode="normal"
-  [[ "$RTK_MODE" == "true" ]] && mode="rtk"
   RUN_REPORT_PENDING=false
   RUN_REPORT_DIR=""
   RUN_USAGE_FILE=""
-  RTK_RUN_BIN=""
-  RTK_ENV_KEYS=()
-  RTK_ENV_VALS=()
 
   local problem=""
   if [[ -z "$COPILOT_S_RUN_ID" ]]; then
@@ -524,15 +434,11 @@ start_run_report() {
     problem="python3 not found"
   fi
   if [[ -n "$problem" ]]; then
-    if [[ "$mode" == "rtk" ]]; then
-      echo -e "${RED}RTK mode not started: ${problem}. Nothing was launched.${RESET}" >&2
-      exit 1
-    fi
     echo -e "${YELLOW}Warning: ${problem} — no session report for this launch.${RESET}" >&2
     return 0
   fi
 
-  local -a args=(start --run-id "$COPILOT_S_RUN_ID" --mode "$mode" --cwd "$PWD" --copilot-s-version "$COPILOT_S_VERSION")
+  local -a args=(start --run-id "$COPILOT_S_RUN_ID" --mode normal --cwd "$PWD" --copilot-s-version "$COPILOT_S_VERSION")
   if [[ -n "$session_id" ]]; then
     args+=(--launch-kind resume --resume-session-id "$session_id")
   else
@@ -545,35 +451,10 @@ start_run_report() {
     args+=(--usage-file-owner owned)
   fi
   [[ -n "${COPILOT_OTEL_FILE_EXPORTER_PATH:-}" ]] && args+=(--otel-file "$COPILOT_OTEL_FILE_EXPORTER_PATH")
-  local project_dir
-  for project_dir in "${SESSION_PROJECT_DIRS[@]+"${SESSION_PROJECT_DIRS[@]}"}"; do
-    args+=("--project-dir=$project_dir")
-  done
-  if [[ -n "$SESSION_PROJECT_UNKNOWN" ]]; then
-    args+=("--project-dir-unknown=$SESSION_PROJECT_UNKNOWN")
-  fi
-  if [[ "$mode" == "rtk" ]]; then
-    args+=(--plugin-dir "$RTK_PLUGIN_DIR")
-    local extra_dir
-    for extra_dir in "${CALLER_PLUGIN_DIRS[@]+"${CALLER_PLUGIN_DIRS[@]}"}"; do
-      args+=("--extra-plugin-dir=$extra_dir")
-    done
-    if [[ "$CALLER_SESSION_CWD_UNCERTAIN" == "true" ]]; then
-      args+=(--session-cwd-uncertain)
-    fi
-  fi
 
   local out="" rc=0
   out=$(python3 "$SESSION_REPORT_HELPER" "${args[@]}") || rc=$?
   if [[ $rc -ne 0 ]]; then
-    if [[ "$mode" == "rtk" ]]; then
-      if [[ $rc -eq 3 ]]; then
-        echo -e "${RED}RTK mode refused (see above). Nothing was launched.${RESET}" >&2
-      else
-        echo -e "${RED}RTK mode not started: the session report helper failed (exit $rc). Nothing was launched.${RESET}" >&2
-      fi
-      exit 1
-    fi
     echo -e "${YELLOW}Warning: session report not started (exit $rc) — launching without a report.${RESET}" >&2
     return 0
   fi
@@ -583,105 +464,23 @@ start_run_report() {
     case "$key" in
       RUN_DIR) RUN_REPORT_DIR="$value" ;;
       USAGE_FILE) RUN_USAGE_FILE="$value" ;;
-      RTK_BIN) RTK_RUN_BIN="$value" ;;
-      RTK_DB_PATH|RTK_TEE_DIR|RTK_RECALL_DB|RTK_CONFIG_DIR|RTK_TELEMETRY_DISABLED)
-        RTK_ENV_KEYS+=("$key")
-        RTK_ENV_VALS+=("$value")
-        ;;
     esac
   done <<< "$out"
 
   if [[ -z "$RUN_REPORT_DIR" ]]; then
-    if [[ "$mode" == "rtk" ]]; then
-      echo -e "${RED}RTK mode not started: the session report helper returned no run folder. Nothing was launched.${RESET}" >&2
-      exit 1
-    fi
     echo -e "${YELLOW}Warning: session report helper returned no run folder — launching without a report.${RESET}" >&2
     return 0
-  fi
-  if [[ "$mode" == "rtk" && ( -z "$RTK_RUN_BIN" || ${#RTK_ENV_KEYS[@]} -ne 5 ) ]]; then
-    echo -e "${RED}RTK mode not started: incomplete RTK isolation settings from the helper. Nothing was launched.${RESET}" >&2
-    exit 1
   fi
   RUN_REPORT_PENDING=true
   return 0
 }
 
-# RTK mode only: drop every inherited RTK_* variable (names only — values
-# are never printed) and export this launch's isolated RTK paths plus the
-# pinned binary and run folder the session-local hook reads. HOME and all
-# other variables are left untouched. No eval: names come from a fixed case.
-apply_rtk_env() {
-  local name i=0
-  for name in $(compgen -e); do
-    case "$name" in
-      RTK_*) unset "$name" ;;
-    esac
-  done
-  while [[ $i -lt ${#RTK_ENV_KEYS[@]} ]]; do
-    case "${RTK_ENV_KEYS[$i]}" in
-      RTK_DB_PATH|RTK_TEE_DIR|RTK_RECALL_DB|RTK_CONFIG_DIR|RTK_TELEMETRY_DISABLED)
-        export "${RTK_ENV_KEYS[$i]}=${RTK_ENV_VALS[$i]}"
-        ;;
-    esac
-    i=$((i + 1))
-  done
-  export COPILOT_S_RUN_DIR="$RUN_REPORT_DIR"
-  export COPILOT_S_RTK_BIN="$RTK_RUN_BIN"
-}
-
-# RTK mode only, after a successful start/preflight: start this launch's own
-# RTK publisher in the background (one per launch, never a daemon). It
-# republishes ~/.copilot/copilot-s-rtk-export/v1/runs/<run-id>.json about
-# every 30 s with one bounded `rtk gain` at a time on the launch's private
-# database, leads its own process group, ignores SIGINT, and exits on
-# SIGTERM/SIGHUP, once the run is finalized, or as soon as its parent is no
-# longer this shell ($$ — run_copilot is never called from a subshell).
-# No output reaches the terminal. Failing to start it never affects the
-# launch.
-start_rtk_publisher() {
-  RTK_PUBLISHER_PID=""
-  [[ "$RTK_MODE" == "true" && "$RUN_REPORT_PENDING" == "true" && -n "$COPILOT_S_RUN_ID" ]] || return 0
-  python3 "$SESSION_REPORT_HELPER" rtk-publisher --run-id "$COPILOT_S_RUN_ID" --parent-pid "$$" \
-    </dev/null >/dev/null 2>&1 &
-  RTK_PUBLISHER_PID=$!
-  return 0
-}
-
-# Stop and REAP this launch's RTK publisher (no-op if none): SIGTERM to its
-# process group (it and any running `rtk gain` child) and to the PID itself,
-# up to 5 s for it to exit, then SIGKILL to the group and PID, then `wait`.
-# Called right after `copilot` returns and again (no-op) before the run is
-# finalized and on exit, so a late active result can never be published
-# after the final figures.
-stop_rtk_publisher() {
-  local pid="${RTK_PUBLISHER_PID:-}"
-  [[ -n "$pid" ]] || return 0
-  RTK_PUBLISHER_PID=""
-  kill -TERM -- "-$pid" 2>/dev/null || true
-  kill -TERM "$pid" 2>/dev/null || true
-  local tries=0
-  while kill -0 "$pid" 2>/dev/null && [[ $tries -lt 50 ]]; do
-    sleep 0.1
-    tries=$((tries + 1))
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -KILL -- "-$pid" 2>/dev/null || true
-    kill -KILL "$pid" 2>/dev/null || true
-  fi
-  wait "$pid" 2>/dev/null || true
-  return 0
-}
-
 # Finalize this launch's run record exactly once (state, exact session link,
-# OTEL usage, frozen estimated cost, RTK aggregates). Called right after the
-# task ingest (so the official pricing cache is as fresh as the ingest left
-# it, and before a possible session delete), and again as a no-op safety net
-# after the stop flow. Never fatal.
+# OTEL usage, frozen estimated cost). Called right after the task ingest (so
+# the official pricing cache is as fresh as the ingest left it, and before a
+# possible session delete), and again as a no-op safety net after the stop
+# flow. Never fatal.
 finalize_run_report() {
-  # The launch's publisher must be gone (stopped and reaped) before the
-  # final figures are written and published.
-  stop_rtk_publisher
   [[ "$RUN_REPORT_PENDING" == "true" ]] || return 0
   RUN_REPORT_PENDING=false
   local -a args=(finish --run-id "$COPILOT_S_RUN_ID" --exit-code "${REPORT_EXIT_CODE:-1}" --session-state-dir "$SESSION_STATE_DIR")
@@ -777,6 +576,33 @@ with open(sys.argv[1]) as f:
   echo "unnamed"
 }
 
+# Names occupy one field in the pipe-delimited index.
+normalize_session_name() {
+  local name="$1"
+  name="${name//|/ }"
+  name="${name//$'\n'/ }"
+  name="${name//$'\r'/ }"
+  name="${name#"${name%%[![:space:]]*}"}"
+  printf '%s' "${name%"${name##*[![:space:]]}"}"
+}
+
+# Copy the index for an append transaction, preserving every existing byte.
+# Add a separator only when a nonempty index lacks its final newline.
+copy_session_index_for_append() {
+  [[ -f "$SESSIONS_FILE" ]] || return 0
+  cat "$SESSIONS_FILE" || return 1
+  [[ -s "$SESSIONS_FILE" ]] || return 0
+  local last_byte
+  last_byte=$(tail -c 1 "$SESSIONS_FILE" | od -An -tx1) || return 1
+  if [[ "${last_byte//[[:space:]]/}" != "0a" ]]; then
+    printf '\n' || return 1
+  fi
+}
+
+valid_session_index_field() {
+  [[ "$1" != *'|'* && "$1" != *$'\n'* && "$1" != *$'\r'* ]]
+}
+
 # --- Save / update a session entry ---
 # Returns non-zero if the index was not updated (session-list lock busy/
 # unavailable — warning already shown — or a temp-file write/rename failed);
@@ -794,11 +620,7 @@ save_session() {
 save_session_unlocked() {
   local session_id="$1" name="$2" timestamp="$3" cwd="$4"
   local force="${5:-false}"
-  # Names occupy one pipe-delimited field. Keep the serialized value safe and
-  # use the same normalized value for subsequent display/listing.
-  name="${name//|/ }"
-  name="${name#"${name%%[![:space:]]*}"}"
-  name="${name%"${name##*[![:space:]]}"}"
+  name=$(normalize_session_name "$name")
 
   # Every step that affects the index is checked explicitly (this runs
   # under `if`, where errexit is off). The index is only ever replaced by a
@@ -821,12 +643,22 @@ save_session_unlocked() {
     if [[ "$should_update" == "true" ]]; then
       tmp=$(mktemp "$SESSIONS_FILE.XXXXXX") || return 1
       [[ -n "$tmp" ]] || return 1
-      if ! while IFS='|' read -r eid ename ets ecwd; do
-        [[ -z "$eid" ]] && continue
+      local line eid ename ets ecwd
+      if ! while IFS= read -r line || [[ -n "$line" ]]; do
+        IFS='|' read -r eid ename ets ecwd <<< "$line"
         if [[ "$eid" == "$session_id" ]]; then
-          echo "${session_id}|${name}|${timestamp}|${cwd}" || write_ok=false
+          # Do not let a save reinterpret an unresolved malformed entry.
+          if [[ "$line" == *'|'*'|'*'|'*'|'* ]] \
+              || ! valid_session_index_field "${ets:-$timestamp}" \
+              || ! valid_session_index_field "${ecwd:-$cwd}"; then
+            write_ok=false
+            break
+          fi
+          # Keep the current list location, not the workspace cwd passed
+          # by post_session. It may have changed while Copilot was running.
+          printf '%s|%s|%s|%s\n' "$session_id" "$name" "${ets:-$timestamp}" "${ecwd:-$cwd}" || write_ok=false
         else
-          echo "${eid}|${ename}|${ets}|${ecwd}" || write_ok=false
+          printf '%s\n' "$line" || write_ok=false
         fi
       done < "$SESSIONS_FILE" > "$tmp"; then
         write_ok=false
@@ -841,12 +673,13 @@ save_session_unlocked() {
 
   # New entry: copy the current index plus the new row into our temp file,
   # then rename it into place (same transaction rules as above).
+  valid_session_index_field "$timestamp" && valid_session_index_field "$cwd" || return 1
   tmp=$(mktemp "$SESSIONS_FILE.XXXXXX") || return 1
   [[ -n "$tmp" ]] || return 1
-  if [[ -f "$SESSIONS_FILE" ]] && ! cat "$SESSIONS_FILE" > "$tmp"; then
+  if ! copy_session_index_for_append > "$tmp"; then
     write_ok=false
   fi
-  if [[ "$write_ok" != "true" ]] || ! echo "${session_id}|${name}|${timestamp}|${cwd}" >> "$tmp" \
+  if [[ "$write_ok" != "true" ]] || ! printf '%s|%s|%s|%s\n' "$session_id" "$name" "$timestamp" "$cwd" >> "$tmp" \
       || ! mv -f "$tmp" "$SESSIONS_FILE"; then
     rm -f "$tmp"
     return 1
@@ -857,21 +690,58 @@ save_session_unlocked() {
 # --- Refresh stale names in the sessions file ---
 refresh_session_names() {
   [[ -f "$SESSIONS_FILE" ]] || return 0
-  local tmp
-  tmp=$(mktemp)
-  while IFS='|' read -r id name timestamp cwd; do
-    [[ -z "$id" ]] && continue
-    # Backfill cwd if missing (migration from old format)
-    if [[ -z "$cwd" ]] && [[ -d "$SESSION_STATE_DIR/$id" ]]; then
-      cwd=$(grep '^cwd:' "$SESSION_STATE_DIR/$id/workspace.yaml" 2>/dev/null | sed 's/^cwd: *//' || true)
+  local tmp line id name timestamp cwd updated changed=false write_ok=true
+  local dir yaml imported_name imported_timestamp imported_cwd
+  tmp=$(mktemp "$SESSIONS_FILE.XXXXXX") || return 1
+  if ! while IFS= read -r line || [[ -n "$line" ]]; do
+    IFS='|' read -r id name timestamp cwd <<< "$line"
+    updated="$line"
+    if [[ "$line" == *'|'*'|'*'|'*'|'* ]]; then
+      # Old imports wrote raw titles. Repair only an exact match to what
+      # the old importer would have written, not arbitrary extra fields.
+      if [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        dir="$SESSION_STATE_DIR/$id"
+        yaml="$dir/workspace.yaml"
+        if [[ -f "$yaml" ]]; then
+          imported_timestamp=$(grep '^created_at:' "$yaml" 2>/dev/null | sed 's/^created_at: *//' || true)
+          imported_cwd=$(grep '^cwd:' "$yaml" 2>/dev/null | sed 's/^cwd: *//' || true)
+          if valid_session_index_field "$imported_timestamp" && valid_session_index_field "$imported_cwd"; then
+            imported_name=$(get_session_name "$dir") || { write_ok=false; break; }
+            if [[ "$imported_name" == *'|'* && "$line" == "$id|$imported_name|$imported_timestamp|$imported_cwd" ]]; then
+              name=$(normalize_session_name "$imported_name")
+              updated="$id|$name|$imported_timestamp|$imported_cwd"
+            fi
+          fi
+        fi
+      fi
+    elif [[ -n "$id" && "$line" == *'|'*'|'* && -d "$SESSION_STATE_DIR/$id" ]]; then
+      # Backfill only missing list locations (migration from old format).
+      if [[ -z "$cwd" ]]; then
+        cwd=$(grep '^cwd:' "$SESSION_STATE_DIR/$id/workspace.yaml" 2>/dev/null | sed 's/^cwd: *//' || true)
+      fi
+      if [[ "$name" == "unnamed" || -z "$name" ]]; then
+        name=$(get_session_name "$SESSION_STATE_DIR/$id") || { write_ok=false; break; }
+        name=$(normalize_session_name "$name")
+      fi
+      if valid_session_index_field "$cwd"; then
+        updated="${id}|${name}|${timestamp}|${cwd}"
+      fi
     fi
-    # Refresh unnamed entries
-    if [[ "$name" == "unnamed" || -z "$name" ]] && [[ -d "$SESSION_STATE_DIR/$id" ]]; then
-      name=$(get_session_name "$SESSION_STATE_DIR/$id")
-    fi
-    echo "${id}|${name}|${timestamp}|${cwd}"
-  done < "$SESSIONS_FILE" > "$tmp"
-  mv "$tmp" "$SESSIONS_FILE"
+    [[ "$updated" == "$line" ]] || changed=true
+    printf '%s\n' "$updated" || { write_ok=false; break; }
+  done < "$SESSIONS_FILE" > "$tmp"; then
+    write_ok=false
+  fi
+  if [[ "$write_ok" != "true" ]]; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if [[ "$changed" != "true" ]]; then
+    rm -f "$tmp"
+  elif ! mv -f "$tmp" "$SESSIONS_FILE"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 # --- Detect which session copilot just used ---
@@ -1018,32 +888,52 @@ load_context_labels() {
 # --- Import any sessions from copilot state not yet tracked ---
 sync_sessions() {
   [[ -d "$SESSION_STATE_DIR" ]] || return 0
-  touch "$SESSIONS_FILE"
+  # Stage the whole import once under the same writer lock as saves.
+  local tmp="" dir id yaml cwd created_at display_name write_ok=true
   for dir in "$SESSION_STATE_DIR"/*/; do
     [[ -d "$dir" ]] || continue
-    local id
     id=$(basename "$dir")
+    [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
     # Skip if already tracked
     grep -q "^${id}|" "$SESSIONS_FILE" 2>/dev/null && continue
-    local yaml="$dir/workspace.yaml"
+    yaml="$dir/workspace.yaml"
     [[ -f "$yaml" ]] || continue
-    local cwd created_at
     cwd=$(grep '^cwd:' "$yaml" 2>/dev/null | sed 's/^cwd: *//' || true)
     created_at=$(grep '^created_at:' "$yaml" 2>/dev/null | sed 's/^created_at: *//' || true)
-    local display_name
-    display_name=$(get_session_name "$dir")
-    echo "${id}|${display_name}|${created_at}|${cwd}" >> "$SESSIONS_FILE"
+    valid_session_index_field "$cwd" && valid_session_index_field "$created_at" || continue
+    display_name=$(get_session_name "$dir") || { write_ok=false; break; }
+    display_name=$(normalize_session_name "$display_name")
+    if [[ -z "$tmp" ]]; then
+      tmp=$(mktemp "$SESSIONS_FILE.XXXXXX") || return 1
+      if ! copy_session_index_for_append > "$tmp"; then
+        write_ok=false
+        break
+      fi
+    fi
+    if ! printf '%s|%s|%s|%s\n' "$id" "$display_name" "$created_at" "$cwd" >> "$tmp"; then
+      write_ok=false
+      break
+    fi
   done
+  if [[ -n "$tmp" ]]; then
+    if [[ "$write_ok" == "true" ]] && mv -f "$tmp" "$SESSIONS_FILE"; then
+      return 0
+    fi
+    rm -f "$tmp"
+    return 1
+  fi
+  [[ "$write_ok" == "true" ]]
 }
 
 # --- Display session list ---
 list_sessions() {
   # Import/refresh the index only while holding the lock; if it is busy,
-  # list the index as it is without modifying it.
-  if registry_lock; then
-    sync_sessions
+  # list the index as it is without modifying it. A read-only redisplay
+  # after reclassification must not import or refresh any entries either.
+  if [[ "${1:-}" != "read-only" ]] && registry_lock; then
+    sync_sessions || echo "Warning: could not import session-list entries." >&2
     if [[ -f "$SESSIONS_FILE" ]] && [[ -s "$SESSIONS_FILE" ]]; then
-      refresh_session_names
+      refresh_session_names || echo "Warning: could not refresh session-list entries." >&2
     fi
     registry_unlock
   fi
@@ -1059,10 +949,12 @@ list_sessions() {
   FILTERED_FILE=$(mktemp)
 
   local has_entries=false
-  while IFS='|' read -r id name timestamp cwd; do
+  local line id name timestamp cwd
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    IFS='|' read -r id name timestamp cwd <<< "$line"
     [[ -z "$id" ]] && continue
     if [[ "$SHOW_ALL" == "true" ]] || [[ "$cwd" == "$PWD" ]]; then
-      echo "${id}|${name}|${timestamp}|${cwd}" >> "$FILTERED_FILE"
+      printf '%s\n' "$line" >> "$FILTERED_FILE"
       has_entries=true
     fi
   done < "$SESSIONS_FILE"
@@ -1076,7 +968,7 @@ list_sessions() {
   if [[ "$SHOW_ALL" == "true" ]]; then
     echo -e "\n${BOLD}${CYAN}╔══ All Sessions ══╗${RESET}"
   else
-    echo -e "\n${BOLD}${CYAN}╔══ Sessions ($(short_path "$PWD")) ══╗${RESET}"
+    printf '\n%b╔══ Sessions (%s) ══╗%b\n' "$BOLD$CYAN" "$(short_path "$PWD")" "$RESET"
   fi
   echo ""
 
@@ -1098,18 +990,17 @@ list_sessions() {
       status="${DIM}○${RESET} "
     fi
 
-    local dir_info=""
-    if [[ "$SHOW_ALL" == "true" && -n "$cwd" ]]; then
-      dir_info="  ${DIM}$(short_path "$cwd")${RESET}"
-    fi
-
     local ctx_info=""
     local ctx_label="${CONTEXT_LABELS[$((i - 1))]:-}"
     if [[ -n "$ctx_label" ]]; then
       ctx_info="  ${DIM}(${ctx_label})${RESET}"
     fi
 
-    echo -e "  ${status}${BOLD}${i})${RESET} ${name:-unnamed}  ${DIM}[${short_id}…]  ${display_date}${RESET}${dir_info}${ctx_info}"
+    printf '  %b%s)%b %s  %b[%s…]  %s%b' "$status$BOLD" "$i" "$RESET" "${name:-unnamed}" "$DIM" "$short_id" "$display_date" "$RESET"
+    if [[ "$SHOW_ALL" == "true" && -n "$cwd" ]]; then
+      printf '  %b%s%b' "$DIM" "$(short_path "$cwd")" "$RESET"
+    fi
+    printf '%b\n' "$ctx_info"
     i=$((i + 1))
   done < "$FILTERED_FILE"
 
@@ -1118,14 +1009,128 @@ list_sessions() {
     echo -e "  ${BOLD}${CYAN}a)${RESET} Show all sessions"
   fi
   echo -e "  ${BOLD}${GREEN}n)${RESET} New session"
+  echo -e "  ${BOLD}${CYAN}m)${RESET} Change a session's list location (working directory and cleanup scope unchanged)"
   echo -e "  ${BOLD}${YELLOW}d)${RESET} Delete a session"
   echo -e "  ${BOLD}${YELLOW}c)${RESET} Clean up empty sessions (recoverable)"
-  echo -e "  ${BOLD}${YELLOW}r)${RESET} Clean run reports and private RTK data (recoverable)"
+  echo -e "  ${BOLD}${YELLOW}r)${RESET} Clean run reports (recoverable)"
   echo -e "  ${BOLD}${RED}x)${RESET} Permanently purge a quarantined-session batch (irreversible)"
   echo -e "  ${BOLD}${CYAN}p)${RESET} Refresh subagent models from current prices"
   echo -e "  ${BOLD}q)${RESET} Quit"
   echo ""
   return 0
+}
+
+# --- Change only the list location of one existing session (menu option m) ---
+resolve_list_directory() {
+  local path="$1"
+  [[ -n "$path" && "$path" != *'|'* && "$path" != *[[:cntrl:]]* ]] || return 1
+  case "$path" in
+    '~') path="$HOME" ;;
+    \~/*) path="${HOME%/}/${path#\~/}" ;;
+    /*) ;;
+    *) path="${PWD%/}/$path" ;;
+  esac
+  # Use a subshell and logical cd to match the spelling used by $PWD for
+  # local filtering (including symlinks). The marker lets the caller check
+  # for a trailing newline instead of losing it to command substitution.
+  ( cd -L -- "$path" >/dev/null 2>&1 && printf '%s.' "$PWD" )
+}
+
+update_list_directory() {
+  registry_lock || return 1
+  local rc=0
+  # Operate on bytes to leave every other row, including its line ending,
+  # untouched. Check the displayed row again under the shared writer lock.
+  python3 -c '
+import os
+import stat
+import sys
+import tempfile
+
+index, session_dir, selected, destination = map(os.fsencode, sys.argv[1:])
+sid = selected.split(b"|", 1)[0]
+tmp = None
+try:
+    if not os.path.isdir(session_dir) or not os.path.isdir(destination):
+        sys.exit("Session or destination directory no longer exists.")
+    if not stat.S_ISREG(os.lstat(index).st_mode):
+        sys.exit("Session list is not a regular file.")
+    with open(index, "rb") as source:
+        rows = source.read().split(b"\n")
+    matches = [i for i, row in enumerate(rows) if row.split(b"|", 1)[0] == sid]
+    if len(matches) != 1 or rows[matches[0]] != selected:
+        sys.exit("Selected session-list entry changed, disappeared, or is duplicated. Select it again.")
+    i = matches[0]
+    rows[i] = rows[i].rsplit(b"|", 1)[0] + b"|" + destination
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(index), prefix=b".copilot-sessions.", delete=False) as out:
+        tmp = out.name
+        out.write(b"\n".join(rows))
+    os.replace(tmp, index)
+    tmp = None
+except OSError as exc:
+    sys.exit("Could not update the session list: " + exc.strerror)
+finally:
+    if tmp is not None:
+        os.unlink(tmp)
+' "$SESSIONS_FILE" "$1" "$2" "$3" || rc=$?
+  registry_unlock
+  return "$rc"
+}
+
+change_session_list_directory() {
+  local number="" line id name timestamp previous input="" destination confirm=""
+  printf 'Session number to reclassify (Enter to cancel): '
+  if ! IFS= read -r number < /dev/tty || [[ -z "$number" ]]; then
+    echo "Cancelled."
+    return 0
+  fi
+  if [[ ! "$number" =~ ^[1-9][0-9]*$ ]] || ! line=$(sed -n "${number}p" "$FILTERED_FILE" 2>/dev/null); then
+    echo "Select one session by its displayed number."
+    return 0
+  fi
+  IFS='|' read -r id name timestamp previous <<< "$line"
+  if [[ "$line" == *'|'*'|'*'|'*'|'* ]]; then
+    echo "This session-list entry has ambiguous fields and was left unchanged."
+    return 0
+  fi
+  if [[ ! "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "$line" != *'|'*'|'*'|'* \
+        || ! -d "$SESSION_STATE_DIR/$id" ]]; then
+    echo "No valid existing session selected."
+    return 0
+  fi
+
+  printf 'Destination directory (~ and ~/… supported; Enter to cancel): '
+  if ! IFS= read -r input < /dev/tty || [[ -z "$input" ]]; then
+    echo "Cancelled."
+    return 0
+  fi
+  if ! destination=$(resolve_list_directory "$input"); then
+    echo "Enter an existing, accessible directory without pipes or control characters."
+    return 0
+  fi
+  destination="${destination%.}"
+  if [[ "$destination" != /* || "$destination" == *'|'* || "$destination" == *[[:cntrl:]]* ]]; then
+    echo "The resolved directory cannot be stored in the session list."
+    return 0
+  fi
+  if [[ "$destination" == "$previous" ]]; then
+    echo "That is already this session's list location."
+    return 0
+  fi
+
+  printf '\nSession: %s [%s]\n  Previous list location: %s\n  New list location:      %s\n' \
+    "${name:-unnamed}" "$id" "${previous:-(none)}" "$destination"
+  echo "Only the copilot-s list changes. The session's working directory, files, history, and cleanup scope stay as they were."
+  printf 'Type yes to confirm (anything else cancels): '
+  if ! IFS= read -r confirm < /dev/tty || [[ "$confirm" != "yes" ]]; then
+    echo "Cancelled."
+    return 0
+  fi
+  if update_list_directory "$SESSION_STATE_DIR/$id" "$line" "$destination"; then
+    printf 'Session now appears in the copilot-s list for %s.\n' "$destination"
+  else
+    echo "List location was not changed." >&2
+  fi
 }
 
 # --- Post-session: keep/delete then rename ---
@@ -1247,94 +1252,11 @@ run_copilot() {
   # them. Keep the end marker and its positional remainder untouched.
   local -a copilot_args=() positional_args=()
   local caller_names_session=false caller_selects_session=false caller_usage_file=false
-  CALLER_PLUGIN_DIRS=()
-  CALLER_SESSION_CWD_UNCERTAIN=false
-  SESSION_PROJECT_DIRS=()
-  SESSION_PROJECT_UNKNOWN=""
-  local caller_c_dir="" add_dir
-  local -a caller_add_dirs=()
-  [[ -n "$session_id" ]] && CALLER_SESSION_CWD_UNCERTAIN=true
   while [[ $# -gt 0 ]]; do
-    # Options that decide which directory the session runs in (recorded
-    # only; every option is still handled unchanged by the case below).
-    case "$1" in
-      -C)
-        CALLER_SESSION_CWD_UNCERTAIN=true
-        if [[ $# -gt 1 && "$2" != "--" && -n "$2" ]]; then
-          caller_c_dir="$2"
-        else
-          SESSION_PROJECT_UNKNOWN="-C without a directory"
-        fi
-        ;;
-      -C?*)
-        CALLER_SESSION_CWD_UNCERTAIN=true
-        caller_c_dir="${1#-C}"
-        caller_c_dir="${caller_c_dir#=}"
-        if [[ -z "$caller_c_dir" ]]; then
-          SESSION_PROJECT_UNKNOWN="-C without a directory"
-        fi
-        ;;
-      --worktree|--worktree=*)
-        CALLER_SESSION_CWD_UNCERTAIN=true
-        SESSION_PROJECT_UNKNOWN="--worktree: the session runs in a worktree copilot-s does not inspect"
-        ;;
-      --resume=*)
-        note_resumed_session_dir "${1#--resume=}"
-        ;;
-      -r?*)
-        note_resumed_session_dir "${1#-r}"
-        ;;
-      --resume|-r|--continue)
-        SESSION_PROJECT_UNKNOWN="$1 without a session id: copilot-s cannot tell which session, and so which directory, Copilot will open"
-        ;;
-      --connect|--connect=*)
-        SESSION_PROJECT_UNKNOWN="--connect: the session runs in a directory copilot-s cannot inspect"
-        ;;
-      --session-id)
-        if [[ $# -gt 1 && "$2" != "--" ]]; then
-          note_selected_session_dir "$2"
-        fi
-        ;;
-      --session-id=*)
-        note_selected_session_dir "${1#--session-id=}"
-        ;;
-      --add-dir)
-        # Additional directories also feed Copilot's hook discovery. The
-        # operand (consumed unchanged by the case below) is recorded raw;
-        # a missing one is recorded empty and makes the directory unknown.
-        if [[ $# -gt 1 && "$2" != "--" ]]; then
-          caller_add_dirs+=("$2")
-        else
-          caller_add_dirs+=("")
-        fi
-        ;;
-      --add-dir=*)
-        caller_add_dirs+=("${1#--add-dir=}")
-        ;;
-    esac
     case "$1" in
       --)
         positional_args=("$@")
         break
-        ;;
-      --plugin-dir|--plugin-dir=*)
-        # Caller plugins pass through untouched; in RTK mode they are
-        # inspected (never modified) by the preflight before launch.
-        if [[ "$1" == "--plugin-dir" ]]; then
-          copilot_args+=("$1")
-          shift
-          if [[ $# -gt 0 && "$1" != "--" ]]; then
-            CALLER_PLUGIN_DIRS+=("$1")
-            copilot_args+=("$1")
-            shift
-          else
-            CALLER_PLUGIN_DIRS+=("")
-          fi
-          continue
-        fi
-        CALLER_PLUGIN_DIRS+=("${1#--plugin-dir=}")
-        copilot_args+=("$1")
-        shift
         ;;
       --usage-output-file|--usage-output-file=*)
         # Caller-owned usage file: passed through untouched; copilot-s then
@@ -1379,7 +1301,6 @@ run_copilot() {
         # These can select an existing session. Leave them untouched and
         # never add a prompted new-session name to a caller-selected session.
         caller_selects_session=true
-        CALLER_SESSION_CWD_UNCERTAIN=true
         if [[ "$1" == "--session-id" ]]; then
           copilot_args+=("$1")
           shift
@@ -1408,46 +1329,10 @@ run_copilot() {
   done
   copilot_args+=(--model auto --auto-tier balance)
 
-  # Directories the session may run in: a menu-resumed session's recorded
-  # directory (Copilot switches to it on resume), an explicit -C target, and
-  # always the launch directory itself (conservative union).
-  if [[ -n "$session_id" ]]; then
-    note_resumed_session_dir "$session_id"
-  fi
-  if [[ -n "$caller_c_dir" ]]; then
-    if [[ "$caller_c_dir" != /* ]]; then
-      caller_c_dir="$PWD/$caller_c_dir"
-    fi
-    SESSION_PROJECT_DIRS+=("$caller_c_dir")
-  fi
-  SESSION_PROJECT_DIRS+=("$PWD")
-  # --add-dir operands (every occurrence, both spellings). Copilot resolves a
-  # relative one against the SESSION working directory: that is the -C
-  # target or the launch directory for a new session, but for a resumed or
-  # selected session it is the session's own directory, so a relative
-  # operand there is unknown (use an absolute path) rather than guessed.
-  for add_dir in "${caller_add_dirs[@]+"${caller_add_dirs[@]}"}"; do
-    if [[ -z "$add_dir" ]]; then
-      SESSION_PROJECT_UNKNOWN="--add-dir without a directory"
-    elif [[ "$add_dir" == /* ]]; then
-      SESSION_PROJECT_DIRS+=("$add_dir")
-    elif [[ -n "$session_id" || "$caller_selects_session" == "true" ]]; then
-      SESSION_PROJECT_UNKNOWN="relative --add-dir $add_dir with a resumed or selected session: Copilot resolves it against that session's directory; pass an absolute path"
-    elif [[ -n "$caller_c_dir" ]]; then
-      SESSION_PROJECT_DIRS+=("$caller_c_dir/$add_dir")
-    else
-      SESSION_PROJECT_DIRS+=("$PWD/$add_dir")
-    fi
-  done
-
-  # Per-launch session report (both modes). In RTK mode this also runs the
-  # full RTK preflight and exits before any prompt or launch if it fails.
+  # Per-launch session report (never blocks the launch).
   start_run_report "$session_id" "$caller_selects_session" "$caller_usage_file"
   if [[ "$RUN_REPORT_PENDING" == "true" && -n "$RUN_USAGE_FILE" ]]; then
     copilot_args+=(--usage-output-file "$RUN_USAGE_FILE")
-  fi
-  if [[ "$RTK_MODE" == "true" ]]; then
-    copilot_args+=(--plugin-dir "$RTK_PLUGIN_DIR")
   fi
 
   # Use Copilot's native name-on-launch option, not a wrapper-only alias
@@ -1484,14 +1369,7 @@ run_copilot() {
   local started_epoch
   started_epoch=$(date +%s)
 
-  if [[ "$RTK_MODE" == "true" ]]; then
-    apply_rtk_env
-    echo -e "${YELLOW}Mode: RTK${RESET} ${DIM}— rtk ${SUPPORTED_RTK_LABEL} hook for this launch only; allowlisted test/build commands become \`rtk <command>\` (Copilot permissions unchanged). Run ${COPILOT_S_RUN_ID}${RESET}"
-  else
-    echo -e "${DIM}Mode: normal${RESET}"
-  fi
   echo -e "${CYAN}Starting copilot...${RESET}\n"
-  start_rtk_publisher
   local copilot_rc=0
   if [[ -n "$session_id" ]]; then
     copilot --resume="$session_id" "${copilot_args[@]}" || copilot_rc=$?
@@ -1501,7 +1379,6 @@ run_copilot() {
   REPORT_EXIT_CODE="$copilot_rc"
   REPORT_LAUNCHED_EPOCH="$started_epoch"
   REPORT_ENDED_EPOCH="$(date +%s)"
-  stop_rtk_publisher
 
   flush_stdin
 
@@ -1532,7 +1409,7 @@ run_copilot() {
 
   # Session report link: the resumed id (helper side), or ONLY the strictly
   # detected single new session directory — never the looser detection
-  # above. The helper cross-checks it against hook/OTEL evidence and records
+  # above. The helper cross-checks it against OTEL evidence and records
   # "unknown" on any ambiguity.
   if [[ -z "$session_id" && $enroll_rc -eq 0 && -n "$enroll_id" ]]; then
     REPORT_SESSION_ID="$enroll_id"
@@ -1667,10 +1544,10 @@ delete_session() {
 }
 
 # --- Recoverable cleanup of empty sessions (menu option c) ---
-# Scope follows what the list is showing: the exact current directory, or
-# every directory when the list shows all sessions. The helper's preview is
-# read-only; only the exact previewed candidates are passed to `apply`, which
-# re-validates each one and moves it into ~/.copilot-s-quarantine (never
+# Local scope matches the session's workspace cwd, not its list location;
+# when the list shows all sessions every directory is in scope. The helper's
+# preview is read-only; only the exact previewed candidates go to `apply`,
+# which re-validates each one and moves it into ~/.copilot-s-quarantine (never
 # deletes). Any helper failure is shown and leaves the session list usable.
 # Before the preview, an explicit opt-in (default No) can include recent
 # empty sessions (no 24h minimum age); the same --include-recent choice is
@@ -2514,11 +2391,11 @@ refresh_model_routing() {
   return 0
 }
 
-# --- Recoverable cleanup of run reports and private RTK data (menu option r) ---
+# --- Recoverable cleanup of run reports (menu option r) ---
 # Shells out to copilot-report-cleanup.py. Scope: every finalized per-launch
 # run report under ~/.copilot/session-reports/runs (ALL workspaces — run
 # records do not store the working directory), each with its private raw/
-# data and, for RTK launches, its matching publication. The preview is
+# data. The preview is
 # read-only; only the exact previewed CANDIDATE lines (run id + fingerprint,
 # same --include-recent choice) are passed to `apply` after an exact `yes`.
 # Runs are MOVED to ~/.copilot/copilot-s-report-quarantine/<batch>/ — never
@@ -2660,7 +2537,7 @@ cleanup_run_reports() {
     return 0
   fi
   while true; do
-    echo -e "\n${BOLD}Run reports and private RTK data — recoverable quarantine (no disk space is freed)${RESET}"
+    echo -e "\n${BOLD}Run reports — recoverable quarantine (no disk space is freed)${RESET}"
     echo -e "  ${BOLD}1)${RESET} Preview, then quarantine finalized run reports (all workspaces)"
     echo -e "  ${BOLD}2)${RESET} List quarantine batches"
     echo -e "  ${BOLD}3)${RESET} Restore a quarantine batch"
@@ -2693,7 +2570,7 @@ empty_session_menu() {
     echo -e "\n${DIM}No saved sessions found.${RESET}"
     echo -e "  ${BOLD}${GREEN}n)${RESET} New session (default)"
     echo -e "  ${BOLD}${CYAN}p)${RESET} Refresh subagent models from current prices"
-    echo -e "  ${BOLD}${YELLOW}r)${RESET} Clean run reports and private RTK data (recoverable)"
+    echo -e "  ${BOLD}${YELLOW}r)${RESET} Clean run reports (recoverable)"
     echo -e "  ${BOLD}${RED}x)${RESET} Permanently purge a quarantined-session batch (irreversible)"
     echo -e "  ${BOLD}q)${RESET} Quit"
     echo -ne "${BOLD}Start a new session? [Enter/n = new, p, r, q]: ${RESET}"
@@ -2725,6 +2602,37 @@ empty_session_menu() {
   done
 }
 
+# A move can empty the local list without changing the cleanup scope.
+# Require an explicit selection before entering the all-sessions menu.
+empty_local_list_after_move() {
+  echo -e "\n${DIM}No sessions listed for the current directory. Still in local view.${RESET}"
+  while true; do
+    echo -ne "${BOLD}Show all sessions [a], start a new session [n], or quit [Enter/q]: ${RESET}"
+    local choice=""
+    prompt_read choice
+    case "$choice" in
+      a|A)
+        SHOW_ALL=true
+        if list_sessions read-only; then
+          select_session "$@"
+        else
+          echo "No sessions left."
+        fi
+        return 0
+        ;;
+      n|N)
+        run_copilot "" "$@"
+        return 0
+        ;;
+      ""|q|Q)
+        echo "Bye!"
+        return 0
+        ;;
+      *) echo "Invalid selection." ;;
+    esac
+  done
+}
+
 # --- Interactive menu ---
 select_session() {
   echo -ne "${BOLD}Select session to resume (or n/q): ${RESET}"
@@ -2745,6 +2653,16 @@ select_session() {
       ;;
     n|N)
       run_copilot "" "$@"
+      ;;
+    m|M)
+      change_session_list_directory
+      if list_sessions read-only; then
+        select_session "$@"
+      elif [[ "$SHOW_ALL" != "true" ]]; then
+        empty_local_list_after_move "$@"
+      else
+        echo "No sessions left."
+      fi
       ;;
     d|D)
       delete_session
@@ -2845,10 +2763,9 @@ ${BOLD}Usage:${RESET}
   copilot-s --all | -a          List every session, across all directories
   copilot-s --report TASK_ID    Print/regenerate the usage report for a task
   copilot-s --task TASK_ID      Alias for --report
-  copilot-s --rtk [...]         Launch this one session in RTK mode (see below)
   copilot-s --session-report SESSION_ID
                                 Print the per-launch report for a session
-                                (read-only; normal and RTK launches by mode)
+                                (read-only)
   copilot-s --help | -h         Show this help and exit
   copilot-s --version | -v      Show the version and exit
 
@@ -2856,19 +2773,23 @@ ${BOLD}Features:${RESET}
   - Copilot launches use Auto with the Balance tier; organization model
     policies may still restrict routing
   - Resume, rename, or delete sessions (single/range/multi-select)
+  - Change the list location for a session (menu \`m\`): choose an existing
+    directory, review the change, then type \`yes\`. Only the copilot-s
+    list changes; the working directory, history, and cleanup scope do not.
+    If the local list becomes empty, choose \`a\` explicitly to show all sessions.
   - Clean up empty sessions (menu \`c\`): previews never-used, unnamed
-    sessions older than 24h in the listed scope (answer \`y\` to the
-    first prompt to also include recent ones, default No) and, after you
-    type \`yes\`, moves them to ~/.copilot-s-quarantine (recoverable, never
+    sessions older than 24h by recorded working directory (all directories
+    in the all-sessions view). Answer \`y\` at the first prompt to include
+    recent ones (default No). After you type \`yes\`, cleanup moves the
+    eligible sessions to ~/.copilot-s-quarantine (recoverable, never
     deleted). Restore with:
     copilot-session-cleanup.py restore --batch <batch>
-  - Clean run reports and private RTK data (menu \`r\`, also offered when
+  - Clean run reports (menu \`r\`, also offered when
     there are no sessions): previews FINALIZED per-launch run reports of
     ALL workspaces (completed/copilot-error/interrupted, finalized more
     than 24h ago unless you opt in to recent ones; active, unfinalized,
     report-failure or uncertain runs are always kept) with their private
-    raw/ data (RTK history DB, tee/recall, Copilot usage file) and matching
-    RTK publication, and after you type \`yes\` MOVES them to
+    raw/ data (Copilot usage file), and after you type \`yes\` MOVES them to
     ~/.copilot/copilot-s-report-quarantine/<batch>/ (recoverable, never
     deleted — no disk space is freed). The submenu lists and restores
     batches; or use:
@@ -2914,28 +2835,13 @@ ${BOLD}Features:${RESET}
   - Per-task usage reports (\`--report\`/\`--task\`), attributed via the current
     git branch (KEY-123-style IDs only) or an interactive prompt that also
     accepts free-form task names
-  - Per-launch session reports for EVERY launch (normal and RTK): exact
-    session link or "unknown", exit status, wall clock, model calls/tokens
-    from the own OTEL file of the launch, an estimated cost frozen with official
-    list prices, and RTK aggregates. Metadata only (no prompts, commands or
+  - Per-launch session reports for EVERY launch: exact session link or
+    "unknown", exit status, wall clock, model calls/tokens from the own
+    OTEL file of the launch, and an estimated cost frozen with official
+    list prices. Metadata only (no prompts, commands or
     output), under ~/.copilot/session-reports (0700/0600). Inspect with
     \`copilot-s --session-report SESSION_ID\` or copilot-session-report.py
     launch|session|compare|mark-outcome.
-
-${BOLD}RTK mode (--rtk):${RESET}
-  Opt-in per launch, never remembered. Requires rtk ${SUPPORTED_RTK_LABEL} exactly
-  and refuses to launch if RTK user config/filters/trust store or an
-  existing \`rtk hook\` Copilot configuration could alter results. A
-  session-local hook (--plugin-dir, never installed) rewrites only simple
-  test/build commands (e.g. \`cargo test\`, \`pytest\`, \`npm run build\`) to
-  \`rtk <command>\`; anything with pipes, redirects, quotes, variables or
-  other shell syntax, and review/exact-output tools (git, diff, grep, cat),
-  runs unchanged. Copilot permissions are NOT widened: the rewritten
-  \`rtk ...\` command is checked by your normal rules and may prompt. If RTK
-  fails during the session the command is denied (never run unfiltered).
-  Raw RTK data (its history DB stores command lines; tee/recall keep
-  output) stays in the private raw/ folder of the launch and is never deleted
-  automatically.
 
 ${BOLD}Environment:${RESET}
   COPILOT_TASK_REPORTS_DIR       Override where task usage reports are written
@@ -2950,7 +2856,6 @@ ${BOLD}Environment:${RESET}
   NO_COLOR                       Disable colour in the menu p overview (also off when not a terminal or TERM=dumb)
   COPILOT_SESSION_REPORT_HELPER  Override the path to copilot-session-report.py
   COPILOT_SESSION_REPORTS_DIR    Override where per-launch run records are kept
-  COPILOT_S_RTK_PLUGIN_DIR       Override the RTK hook plugin directory (absolute)
 
 Verify install with: copilot-s --help
 EOF
@@ -3072,10 +2977,6 @@ main() {
     elif [[ "$arg" == "--all" || "$arg" == "-a" ]]; then
       SHOW_ALL=true
       continue
-    elif [[ "$arg" == "--rtk" ]]; then
-      # Wrapper-only, per-launch flag: consumed here, never passed to copilot.
-      RTK_MODE=true
-      continue
     fi
     remaining+=("$arg")
   done
@@ -3085,30 +2986,11 @@ main() {
     exit $?
   fi
 
-  # RTK mode: read-only preflight before the menu, so a refusal happens
-  # before any session choice or prompt (the full check, including a smoke
-  # test of the real `rtk hook copilot`, runs again right before launch).
-  if [[ "$RTK_MODE" == "true" ]]; then
-    if [[ ! -f "$SESSION_REPORT_HELPER" ]] || ! command -v python3 >/dev/null 2>&1; then
-      echo -e "${RED}RTK mode needs python3 and copilot-session-report.py ($SESSION_REPORT_HELPER). Nothing was launched.${RESET}" >&2
-      exit 1
-    fi
-    if ! python3 "$SESSION_REPORT_HELPER" preflight --mode rtk --cwd "$PWD" --plugin-dir "$RTK_PLUGIN_DIR" >/dev/null; then
-      echo -e "${RED}RTK mode refused (see above). Nothing was launched.${RESET}" >&2
-      exit 1
-    fi
-  fi
-
   set -- "${remaining[@]+"${remaining[@]}"}"
 
   echo -e "${BOLD}${CYAN}┌──────────────────────────────┐${RESET}"
   echo -e "${BOLD}${CYAN}│  Copilot Session Manager     │${RESET}"
   echo -e "${BOLD}${CYAN}└──────────────────────────────┘${RESET}"
-  if [[ "$RTK_MODE" == "true" ]]; then
-    echo -e "  ${BOLD}${YELLOW}[RTK mode]${RESET} ${DIM}this launch only — rtk ${SUPPORTED_RTK_LABEL} hook for simple test/build commands${RESET}"
-  else
-    echo -e "  ${DIM}[normal mode]${RESET}"
-  fi
 
   if list_sessions; then
     select_session "$@"

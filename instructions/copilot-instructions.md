@@ -624,14 +624,6 @@ locations in the handoff when available; do not promise a raw log the
 runner did not retain. Reruns still require relevant changes or concrete
 unresolved evidence and stay within the existing test budgets.
 
-Do not add automatic RTK filtering for these runner forms. The RTK 1.2.0
-preflight found no hook rewrite for `python3 -m unittest`; explicitly
-wrapping it with `rtk test --` preserved a failing exit status and a recall
-reference but omitted an assertion detail from printed output. A synthetic
-`rtk gradlew test` check preserved exit status 7 but omitted failure detail
-and provided no recall reference. Use the native fallback for these forms;
-these checks do not justify a broader RTK recommendation or hook change.
-
 ### Compact handoff manifest
 
 Hand each review/test stage a compact manifest instead of narration or a

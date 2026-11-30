@@ -6,6 +6,91 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+### Added — change where a session appears in the list (menu `m`)
+
+- New session-menu option `m`: pick one displayed session, enter an
+  existing directory (absolute, relative, `~` or `~/…`), review the old and
+  new list locations and type exactly `yes`. Only the `copilot-s` index
+  (`~/.copilot-sessions`, last field now "list directory", defaulting to the
+  workspace cwd) changes — Copilot's recorded working directory, files and
+  conversation are untouched, and directory-scoped empty-session cleanup
+  keeps using the recorded working directory. If the local list becomes
+  empty, `a` must be chosen explicitly to enter the all-sessions view.
+
+### Removed — RTK mode and all RTK-specific code
+
+- **Launcher.** `copilot-s` has no RTK mode any more: no `--rtk` flag or
+  special handling, no RTK preflight, `RTK_*` environment, session-local
+  hook plugin (`bin/copilot-s-rtk-plugin/` deleted), publisher or
+  `COPILOT_S_RTK_PLUGIN_DIR`; the `[normal mode]`/`Mode: normal` labels are
+  gone. A `--rtk` argument is now just an unknown option passed to
+  `copilot`. Menu `r` is now "Clean run reports (recoverable)".
+- **Session reporter.** Only mode `normal` is supported: `start --mode`
+  accepts only `normal`; `launch`, `finish` and `mark-outcome` refuse a
+  record of any other mode before taking the run lock or writing anything;
+  `session`/`compare` skip such records and report
+  `unsupported_run_records`. The `preflight`, `rtk-publisher` and
+  `rtk-publish-reconcile` commands, the hook-configuration scan, RTK
+  statistics/savings, publication and reconciliation code are removed. New
+  records no longer carry `capabilities.rtk_*`, `versions.rtk`, `rtk`,
+  `baseline_notes` or `session.hook_session_ids`; JSON views drop
+  `mixed_modes` and the normal-vs-RTK note. Normal schema v1 records and
+  their lifecycle are unchanged.
+- **Run-report cleanup and purge.** Only normal-mode runs are eligible;
+  no export folder is read, moved or locked any more (lock order is now
+  quarantine transaction lock → run lock). New batches contain `runs/` and
+  `manifest.json` only. Existing normal-only batches keep working (same v1
+  fingerprints; their empty historical `publications/` folder and null
+  `pub_fp` fields are accepted and purged with the batch). A batch whose
+  manifest records a run of an unsupported mode, a non-null historical
+  field, or whose extra folder is not empty is refused as a whole by
+  `restore`/`purge-preview`/`purge` and left untouched.
+- **Installer/uninstaller.** The installer no longer has any plugin step.
+  Install and uninstall share an exclusive lock
+  (`~/.copilot-cli-toolkit/.uninstall.lock`: single-linked regular file,
+  checked before and after `flock`, re-checked before every change; a
+  replaced lock stops the run), and the installer refuses while an
+  uninstall journal is pending. The installer leaves an unchanged
+  destination as is, replaces a previous toolkit-managed file or symlink
+  with `rm -f` (never recursively; a folder there is backed up instead), and
+  creates new symlinks/copies (and the copy-once pricing configs) without
+  replacing anything that appears meanwhile (`ln -s`, `O_EXCL`) — the
+  install stops instead. `uninstall.sh` now runs
+  `scripts/toolkit_uninstall.py`, which removes a manifest entry only when
+  it is part of the current managed inventory and, with the identity
+  recorded at plan time, an exact symlink to this checkout's source or a
+  byte-identical copy: it is renamed (atomic no-replace) to a random name in
+  its folder, verified again and deleted; anything unexpected is put back
+  or kept and reported; every other entry — including leftover plugin files
+  of older versions — is left in place with a diagnostic and stays listed.
+  A journal written before the first change, and cross-checked on resume
+  against the install manifest, this checkout's inventory and
+  `backup-manifest.txt`, makes interrupted runs and failed restores
+  resumable without removing a new file at a removed path (even with the
+  same content) or touching a restored, created or edited destination
+  (fixes a re-run after a partial restore deleting restored files).
+  `--restore-backups` moves the backup itself back into an empty
+  destination on the same filesystem (atomic no-replace rename; nothing is
+  copied or written; the backup is consumed, its `backup-manifest.txt` line
+  stays as history), verified against the identity recorded before the
+  move — anything unexpected is moved back or reported, never deleted;
+  anything already at the destination (including a dangling symlink), a
+  cross-filesystem, missing, changed or misplaced backup is left for you to
+  restore by hand. The installer gives every backup its own fresh folder
+  (`backups/<ts>-<random>/`, no same-second overwrite), binds every copy to
+  a pending placement record with its inode (after an interrupted copy the
+  next run stops and names the path for you to clean up — the leftover is
+  never removed, modified or backed up as your original automatically), and
+  drops a path from the manifest when something else appeared there.
+  `backup-manifest.txt` is never
+  modified; `--dry-run` writes nothing. Accepted residual risks: a
+  concurrent process running as you could replace an entry between
+  uninstall's last check and its delete, or replace the lock file so one
+  step of a second run overlaps.
+- **Not touched on disk:** existing run folders (including any data older
+  versions kept in their `raw/` folders), any other folder below
+  `~/.copilot`, both quarantines, install manifests and backups.
+
 ### Changed — menu `p`: one numbered draft mapping table, accept all/some rows, repropose rows (model-live-refresh-c4)
 
 - **Draft table first.** Balanced menu `p` now runs

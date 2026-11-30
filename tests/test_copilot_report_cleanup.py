@@ -1,7 +1,6 @@
 """Recoverable run-report cleanup, isolated HOME / synthetic producers only.
 
-Positive records come from the real reporter's start -> finish protocol with
-the suite's fake RTK, not fabricated finalized records. Most activity probes
+Records come from the real reporter's start -> finish protocol. Most activity probes
 use the run_lsof seam; one explicitly labelled test uses only system lsof and
 owned fixture paths. No installed CLI, network, real HOME, or other repo is
 accessed. Run with unittest from tests/ (matching the existing suite).
@@ -27,7 +26,6 @@ import uuid
 from unittest import mock
 
 import test_copilot_s as menu_fixture
-import test_copilot_s_rtk_export as export_fixture
 import test_copilot_session_report as report_fixture
 
 
@@ -36,6 +34,8 @@ HELPER = ROOT / "bin/copilot-report-cleanup.py"
 RID = "11111111-1111-4111-8111-111111111111"
 FP = "a" * 64
 BATCH = "20261119-120000-1234abcd"
+IDS = ["00000000-0000-4000-8000-%012d" % n for n in range(1, 301)]
+RUN_EPOCH = 1794312000
 
 
 def load_cleanup():
@@ -48,7 +48,7 @@ def load_cleanup():
 def tree_snapshot(root):
     """Only caller-owned fixtures: bytes, inode and non-atime metadata."""
     root = Path(root)
-    paths = [root, *sorted(root.rglob("*"))] if root.exists() else []
+    paths = [root, *sorted(root.rglob("*"))] if os.path.lexists(root) else []
     out = {}
     for path in paths:
         st = path.lstat()
@@ -64,9 +64,13 @@ class FixtureCrash(BaseException):
     """Simulated process death, bypassing ordinary rollback handlers."""
 
 
-class CleanupHome(export_fixture.ExportHome):
+class CleanupHome(report_fixture.ReportHome):
     def setUp(self):
         super().setUp()
+        clock = mock.patch.object(self.mod, "now_epoch", return_value=RUN_EPOCH)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+        self.addCleanup(os.umask, os.umask(0o077))
         self.cleanup = load_cleanup()
         self.quarantine = self.home / ".copilot/copilot-s-report-quarantine"
         # ctime cannot safely be backdated; advance only the cleanup clock.
@@ -96,17 +100,22 @@ class CleanupHome(export_fixture.ExportHome):
     def assert_ok(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def create(self, index=0, mode="rtk", code=0):
-        rec = self.start_real_run(index, mode=mode, otel=True)
-        self.write_real_evidence(rec, conversations=(export_fixture.SID,), hook=(
-            export_fixture.SID,) if mode == "rtk" else None)
-        if mode == "rtk":
-            self.gain(rec["run_id"])
+    def invoke_reporter(self, *args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = self.mod.main(list(map(str, args)))
+        self.assertEqual(code, 0, stdout.getvalue() + stderr.getvalue())
+
+    def create(self, index=0, code=0):
+        rid = IDS[index]
         epoch = self.clock.return_value
-        self.invoke("finish", "--run-id", rec["run_id"], "--exit-code", code,
-                    "--launched-epoch", epoch, "--ended-epoch", epoch,
-                    "--session-state-dir", self.states)
-        final = self.record(rec["run_id"])
+        otel = self.otel(report_fixture.span())
+        self.invoke_reporter("start", "--run-id", rid, "--mode", "normal", "--cwd", self.cwd,
+                             "--launch-kind", "new", "--usage-file-owner", "caller", "--otel-file", otel)
+        self.invoke_reporter("finish", "--run-id", rid, "--exit-code", code,
+                             "--launched-epoch", epoch, "--ended-epoch", epoch,
+                             "--session-state-dir", self.states)
+        final = self.record(rid)
         self.assertEqual(final["state"], self.cleanup.outcome_from_exit(code)[0])
         report_fixture.write(self.path(final["run_id"]) / "raw/private-tee.txt",
                              "PRIVATE_TEE_SENTINEL\n")
@@ -131,14 +140,45 @@ class CleanupHome(export_fixture.ExportHome):
         path = paths[0]
         return path.parent, json.loads(path.read_bytes())
 
-    def moved(self, mode="rtk"):
-        rec = self.create(mode=mode)
+    def moved(self):
+        rec = self.create()
         _, lines = self.preview()
         self.assertEqual(len(lines), 1)
         self.assert_ok(self.apply_lines(lines))
         batch, manifest = self.batch()
         self.assertEqual(manifest["entries"][0]["state"], "moved")
         return rec, batch, manifest
+
+    def set_historical_layout(self, batch, manifest):
+        """Historical normal-only v1 always wrote an empty auxiliary folder and null pub_fp."""
+        self.assertEqual(manifest["version"], 1)
+        for entry in manifest["entries"]:
+            self.assertNotIn("pub_fp", entry)
+            entry["pub_fp"] = None
+            payload = {"v": 1, "tree": entry["tree_fp"], "publication": None, "mode": "normal"}
+            fingerprint = hashlib.sha256(json.dumps(
+                payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+            self.assertEqual(entry["fingerprint"], fingerprint, "must reproduce the historical v1 digest")
+        (batch / "publications").mkdir(mode=0o700)
+        (batch / "manifest.json").write_text(json.dumps(manifest))
+
+    @staticmethod
+    def make_batch_unsupported(batch, manifest, scenario):
+        if scenario == "mixed":
+            manifest["entries"][-1]["mode"] = report_fixture.UNSUPPORTED_MODE
+        elif scenario == "non-null fingerprint":
+            manifest["entries"][-1]["pub_fp"] = FP
+        elif scenario == "legacy move state":
+            manifest["entries"][-1]["state"] = "pub_moved"
+        elif scenario == "nonempty auxiliary folder":
+            report_fixture.write(batch / "publications/private.json", "do not touch")
+        elif scenario == "symlink auxiliary folder":
+            outside = batch.parent / "outside-dir"
+            report_fixture.write(outside / "private.txt", "do not touch")
+            (batch / "publications").symlink_to(outside, target_is_directory=True)
+        else:
+            raise ValueError(scenario)
+        (batch / "manifest.json").write_text(json.dumps(manifest))
 
     def child(self, code, *args):
         proc = subprocess.Popen([sys.executable, "-u", "-c", code, *map(str, args)],
@@ -182,20 +222,16 @@ class TestPreviewAndSelection(CleanupHome):
         self.assertEqual(tree_snapshot(self.home), before)
         self.assertEqual(self.lsof_calls, [])
 
-    def test_real_normal_rtk_age_policy_and_readonly_preview(self):
-        normal = self.create(mode="normal")
-        rtk = self.create(1)
-        self.assertEqual(rtk["rtk"]["preflight"]["smoke_test"], "passed")
-        self.assertTrue(self.target(rtk).exists())
-        self.assertFalse(self.target(normal).exists())
+    def test_normal_age_policy_and_readonly_preview(self):
+        first = self.create()
+        second = self.create(1)
         before = tree_snapshot(self.home)
         out, lines = self.preview()
         self.assertEqual({line.split("\t")[1] for line in lines},
-                         {normal["run_id"], rtk["run_id"]})
+                         {first["run_id"], second["run_id"]})
         for line in lines:
             self.assertRegex(line, r"^CANDIDATE\t[0-9a-f-]{36}\t[0-9a-f]{64}$")
         self.assertIn("NOT freed", out.stdout)
-        self.assertIn("global RTK", out.stdout)
         self.assertIn("2 run report(s)", out.stdout)
         self.assertEqual(tree_snapshot(self.home), before)
         self.assertFalse(self.quarantine.exists())
@@ -210,7 +246,7 @@ class TestPreviewAndSelection(CleanupHome):
 
     def test_recent_finalization_requires_optin_but_future_never_qualifies(self):
         self.clock.return_value = int(time.time())
-        rec = self.create(mode="normal")
+        rec = self.create()
         self.cleanup_clock.return_value = time.time() + 2
         result, lines = self.preview()
         self.assertEqual(lines, [])
@@ -223,18 +259,15 @@ class TestPreviewAndSelection(CleanupHome):
         self.assertIn("future", out.stdout)
         self.assertTrue(self.path(rec["run_id"]).exists())
 
-    def test_recent_rtk_apply_requires_matching_optin_and_quarantines_both_sources(self):
+    def test_recent_apply_requires_matching_optin_and_quarantines_run(self):
         self.clock.return_value = int(time.time()) - 3600
-        rec = self.create(mode="rtk")
+        rec = self.create()
         self.cleanup_clock.return_value = time.time() + 2
         age = self.cleanup_clock.return_value - self.cleanup.epoch_of_iso(rec["finalized_at"])
         self.assertGreater(age, 0)
         self.assertLess(age, 24 * 3600)
         run = self.path(rec["run_id"])
-        publication = self.target(rec)
         run_before = tree_snapshot(run)
-        publication_before = tree_snapshot(publication)
-        self.assertTrue(publication.is_file())
         _, lines = self.preview(recent=True)
         self.assertEqual(len(lines), 1)
         self.assertRegex(lines[0], r"^CANDIDATE\t%s\t[0-9a-f]{64}\tinclude-recent$" % rec["run_id"])
@@ -252,13 +285,32 @@ class TestPreviewAndSelection(CleanupHome):
         self.assertEqual([(entry["id"], entry["state"]) for entry in manifest["entries"]],
                          [(rec["run_id"], "moved")])
         self.assertFalse(run.exists())
-        self.assertFalse(publication.exists())
         self.assertEqual(tree_snapshot(batch / "runs" / rec["run_id"]), run_before)
-        self.assertEqual(tree_snapshot(batch / "publications" / publication.name), publication_before)
+        self.assertEqual({p.name for p in batch.iterdir()}, {"runs", "manifest.json"})
+
+    def test_incomplete_and_unsupported_runs_are_never_selected(self):
+        pending = self.start()
+        unsupported = self.unsupported_run()
+        final = self.create()
+        protected = [self.path(rid) for rid in (pending, unsupported)]
+        before = [tree_snapshot(path) for path in protected]
+        for recent in (False, True):
+            with self.subTest(include_recent=recent):
+                out, lines = self.preview(recent)
+                self.assertIn("not finalized", out.stdout)
+                self.assertIn("supported run record", out.stdout)
+                self.assertEqual([line.split("\t")[1] for line in lines], [final["run_id"]])
+        self.assert_ok(self.apply_lines(lines, recent=True))
+        self.assertEqual([tree_snapshot(path) for path in protected], before)
+        batch, manifest = self.batch()
+        self.assertEqual([entry["id"] for entry in manifest["entries"]], [final["run_id"]])
+        self.assert_ok(self.command("restore", "--batch", batch.name, "--yes"))
+        self.assertEqual([tree_snapshot(path) for path in protected], before)
+        self.assertTrue(self.path(final["run_id"]).exists())
 
     def test_strict_invalid_records_fail_closed_from_real_producer_seed(self):
-        normal = self.create(mode="normal")
-        rtk = self.create(1)
+        normal = self.create()
+        other = self.create(1)
         cases = [
             (normal, ("schema_version",), True, "supported run record"),
             (normal, ("exit_code",), False, "inconsistent"),
@@ -274,9 +326,8 @@ class TestPreviewAndSelection(CleanupHome):
             (normal, ("state_reason",), "other", "inconsistent"),
             (normal, ("copilot_outcome",), "interrupted", "inconsistent"),
             (normal, ("created_at",), "2099-01-01T00:00:00Z", "out of order"),
-            (normal, ("ended_at",), "2026-11-10T12:00:00+00:00", "timestamps"),
+            (normal, ("ended_at",), "1970-01-01T00:00:01Z", "out of order"),
             (normal, ("finalized_at",), None, "timestamps"),
-            (rtk, ("rtk", "preflight", "smoke_test"), "failed", "supported run record"),
         ]
         for seed, keys, value, reason in cases:
             with self.subTest(field=keys, value=value):
@@ -290,43 +341,27 @@ class TestPreviewAndSelection(CleanupHome):
                 self.assertIsNotNone(problem)
                 self.assertIn(reason, problem)
         # Whole preview also keeps incomplete and unknown/malformed records.
-        for rec, content in ((normal, b"[]"), (rtk, b"{")):
+        for rec, content in ((normal, b"[]"), (other, b"{")):
             (self.path(rec["run_id"]) / "run.json").write_bytes(content)
         _, lines = self.preview(recent=True)
         self.assertEqual(lines, [])
 
     def test_real_error_and_signal_outcomes_remain_eligible(self):
         for index, code in enumerate((0, 7, 126, 127, 129, 130, 131, 143, 255)):
-            self.create(index, mode="normal", code=code)
+            self.create(index, code=code)
         _, lines = self.preview()
         self.assertEqual(len(lines), 9)
 
-    def test_current_environment_and_unexpected_normal_publication_are_kept(self):
-        normal = self.create(mode="normal")
-        rtk = self.create(1)
-        with mock.patch.dict(os.environ, {"COPILOT_S_RUN_ID": rtk["run_id"]}):
+    def test_run_referenced_by_current_environment_is_kept(self):
+        normal = self.create()
+        active = self.create(1)
+        with mock.patch.dict(os.environ, {"COPILOT_S_RUN_ID": active["run_id"]}):
             out, lines = self.preview()
             self.assertEqual([line.split("\t")[1] for line in lines], [normal["run_id"]])
             self.assertIn("current environment", out.stdout)
-        pub = json.loads(self.target(rtk).read_bytes())
-        pub["run"]["run_id"] = normal["run_id"]
-        report_fixture.write(self.target(normal), json.dumps(pub))
-        out, lines = self.preview()
-        self.assertEqual([line.split("\t")[1] for line in lines], [rtk["run_id"]])
-        self.assertIn("publication exists for a normal-mode run", out.stdout)
-
-    def test_publication_future_changes_are_refused_even_with_recent_optin(self):
-        rec = self.create()
-        future = self.cleanup_now + 300
-        os.utime(self.target(rec), (future, future))
-        for recent in (False, True):
-            with self.subTest(recent=recent):
-                out, lines = self.preview(recent)
-                self.assertEqual(lines, [], out.stdout)
-                self.assertIn("future", out.stdout)
 
     def test_raw_future_and_oversized_record_are_kept(self):
-        rec = self.create(mode="normal")
+        rec = self.create()
         raw = self.path(rec["run_id"]) / "raw/private-tee.txt"
         os.utime(raw, (self.cleanup_now + 10, self.cleanup_now + 10))
         out, lines = self.preview(recent=True)
@@ -340,7 +375,7 @@ class TestPreviewAndSelection(CleanupHome):
         self.assertIn("run.json too large", out.stdout)
 
     def test_custom_reports_root_refused_without_writes(self):
-        self.create(mode="normal")
+        self.create()
         _, lines = self.preview()
         before = tree_snapshot(self.home)
         with mock.patch.dict(os.environ, {"COPILOT_SESSION_REPORTS_DIR": str(self.home / "custom")}):
@@ -351,14 +386,14 @@ class TestPreviewAndSelection(CleanupHome):
         self.assertEqual(tree_snapshot(self.home), before)
 
     def test_apply_accepts_exact_candidate_lines_advertised_by_preview(self):
-        self.create(mode="normal")
+        self.create()
         _, lines = self.preview()
         result = self.command("apply", data="\n".join(lines) + "\n")
         self.assert_ok(result)
         self.assertIn("Moved: 1", result.stdout)
 
     def test_invalid_selection_rejects_entire_batch_before_creating_anything(self):
-        self.create(mode="normal")
+        self.create()
         _, lines = self.preview()
         valid = self.select(lines)
         recent = valid.rstrip("\n") + "\tinclude-recent\n"
@@ -382,7 +417,7 @@ class TestPreviewAndSelection(CleanupHome):
                 self.assertIn(reason, result.stderr)
                 self.assertEqual(tree_snapshot(self.home), before)
 
-    def test_changed_since_preview_and_final_capacity_recheck_move_nothing(self):
+    def test_changed_since_preview_and_under_run_lock_moves_nothing(self):
         rec = self.create()
         _, lines = self.preview()
         raw = self.path(rec["run_id"]) / "raw/private-tee.txt"
@@ -395,8 +430,8 @@ class TestPreviewAndSelection(CleanupHome):
         real_lock = self.cleanup.acquire_lock
         def lock_then_change(dir_fd, name, wait):
             fd = real_lock(dir_fd, name, wait)
-            if name == ".capacity.lock":
-                raw.write_text("changed under capacity lock")
+            if name == ".lock":
+                raw.write_text("changed under run lock")
             return fd
         with mock.patch.object(self.cleanup, "acquire_lock", side_effect=lock_then_change):
             result = self.apply_lines(lines)
@@ -404,12 +439,11 @@ class TestPreviewAndSelection(CleanupHome):
         self.assertIn("Moved: 0", result.stdout)
         self.assertIn("changed since the preview", result.stdout)
         self.assertTrue(self.path(rec["run_id"]).exists())
-        self.assertTrue(self.target(rec).exists())
 
 
 class TestPathsAndActivity(CleanupHome):
     def test_symlink_hardlink_fifo_and_writable_entries_are_never_moved(self):
-        seed = self.create(mode="normal")
+        seed = self.create()
         base = self.path(seed["run_id"])
         outside = self.home / "outside-private"
         outside.write_bytes(b"DO_NOT_TOUCH")
@@ -452,7 +486,7 @@ class TestPathsAndActivity(CleanupHome):
                     bad.unlink()
 
     def test_symlink_ancestors_and_unsafe_quarantine_refuse_apply_without_following(self):
-        rec = self.create(mode="normal")
+        rec = self.create()
         _, lines = self.preview()
         outside = self.home / "outside"
         outside.mkdir()
@@ -496,7 +530,7 @@ class TestPathsAndActivity(CleanupHome):
         _, lines = self.preview()
         self.assertEqual(len(lines), 1)
         requested = {path for argv, _ in self.lsof_calls for path in argv[7:]}
-        expected = {str(base), *(str(p) for p in base.rglob("*")), str(self.target(rec))}
+        expected = {str(base), *(str(p) for p in base.rglob("*"))}
         self.assertEqual(requested, expected)
         self.assertTrue(all(len(argv) - 7 <= 200 and 0 < timeout <= 15
                             for argv, timeout in self.lsof_calls))
@@ -521,7 +555,7 @@ class TestPathsAndActivity(CleanupHome):
             self.assertIn("no system lsof", out.stdout)
 
     def test_only_exact_own_run_lock_fact_is_exempt(self):
-        rec = self.create(mode="normal")
+        rec = self.create()
         _, lines = self.preview()
         real_probe = self.cleanup.open_state
         seen = []
@@ -576,7 +610,7 @@ class TestPathsAndActivity(CleanupHome):
             if any(word in diagnostic.lower() for word in denied):
                 self.skipTest("system lsof %s denied (not retried): %s" % (stage, diagnostic))
             self.fail("system lsof %s unexpectedly inconclusive: %s" % (stage, diagnostic))
-        rec = self.create(mode="normal")
+        rec = self.create()
         raw = self.path(rec["run_id"]) / "raw/private-tee.txt"
         with mock.patch.object(self.cleanup, "run_lsof", side_effect=capture):
             state = self.cleanup.open_state([str(raw)])
@@ -603,7 +637,7 @@ class TestPathsAndActivity(CleanupHome):
             self.assertIn("Moved: 1", result.stdout, repr(diagnostics))
 
     def test_tree_depth_read_and_time_budgets_fail_closed_without_waiting(self):
-        rec = self.create(mode="normal")
+        rec = self.create()
         base = self.path(rec["run_id"])
         deep = base / "raw"
         for _ in range(16):
@@ -625,18 +659,14 @@ class TestPathsAndActivity(CleanupHome):
 
 class TestMovesRecoveryAndRestore(CleanupHome):
     def test_real_batch_roundtrip_preserves_bytes_inodes_privacy_and_outside_data(self):
-        normal = self.create(mode="normal")
-        rtk = self.create(1)
+        first = self.create()
+        second = self.create(1)
         outside = []
-        for name in (".local/share/rtk/history.db", ".config/rtk/config.toml",
-                     ".copilot/logs/native.log", ".copilot/session-state/native/events.jsonl",
-                     ".copilot/otel/external.jsonl"):
+        for name in (".copilot/logs/native.log", ".copilot/session-state/native/events.jsonl",
+                     ".copilot/otel/external.jsonl", ".copilot/external-viewer/runs/other.json"):
             path = report_fixture.write(self.home / name, "PRIVATE_OUTSIDE_SENTINEL")
             outside.append((path, tree_snapshot(path)))
-        orphan = report_fixture.write(self.publications / (str(uuid.uuid4()) + ".json"), "{}")
-        outside.append((orphan, tree_snapshot(orphan)))
-        before = {rec["run_id"]: tree_snapshot(self.path(rec["run_id"])) for rec in (normal, rtk)}
-        pub_before = tree_snapshot(self.target(rtk))
+        before = {rec["run_id"]: tree_snapshot(self.path(rec["run_id"])) for rec in (first, second)}
         _, lines = self.preview()
         transitions = []
         real_save = self.cleanup.save_manifest
@@ -645,28 +675,23 @@ class TestMovesRecoveryAndRestore(CleanupHome):
             for entry in manifest["entries"]:
                 if entry["state"] == "pending":
                     self.assertTrue(self.path(entry["id"]).exists())
-                if entry["state"] == "pub_moved":
-                    self.assertTrue(self.path(entry["id"]).exists())
-                    self.assertFalse((self.publications / (entry["id"] + ".json")).exists())
             return real_save(fd, manifest)
         with mock.patch.object(self.cleanup, "save_manifest", side_effect=save):
             result = self.apply_lines(lines)
         self.assert_ok(result)
         self.assertIn("Moved: 2", result.stdout)
         batch, manifest = self.batch()
-        for rec in (normal, rtk):
+        for rec in (first, second):
             self.assertFalse(self.path(rec["run_id"]).exists())
             self.assertEqual(tree_snapshot(batch / "runs" / rec["run_id"]), before[rec["run_id"]])
-        self.assertEqual(tree_snapshot(batch / "publications" / self.target(rtk).name), pub_before)
         states = [m["entries"][1]["state"] for m in transitions]
-        self.assertLess(states.index("pending"), states.index("pub_moved"))
-        self.assertLess(states.index("pub_moved"), states.index("moved"))
+        self.assertLess(states.index("pending"), states.index("moved"))
         text = (batch / "manifest.json").read_text()
         for private in ("PRIVATE_TEE_SENTINEL", "PRIVATE_COMMAND_SENTINEL", "PRIVATE_PROMPT_SENTINEL",
-                        "history.db", str(self.home)):
+                        str(self.home)):
             self.assertNotIn(private, text)
         self.assertLess(len(text), 10000)
-        for path in (self.quarantine, batch, batch / "runs", batch / "publications"):
+        for path in (self.quarantine, batch, batch / "runs"):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((batch / "manifest.json").stat().st_mode), 0o600)
         listing = self.command("list")
@@ -677,17 +702,9 @@ class TestMovesRecoveryAndRestore(CleanupHome):
         self.assert_ok(plan)
         self.assertIn("RESTORABLE\t2", plan.stdout)
         self.assertEqual(tree_snapshot(self.home), readonly)
-        renames = []
-        real_rename = self.cleanup.rename_noreplace_at
-        def rename(sfd, src, dfd, dst):
-            renames.append(src)
-            return real_rename(sfd, src, dfd, dst)
-        with mock.patch.object(self.cleanup, "rename_noreplace_at", side_effect=rename):
-            self.assert_ok(self.command("restore", "--batch", batch.name, "--yes"))
-        self.assertLess(renames.index(rtk["run_id"]), renames.index(rtk["run_id"] + ".json"))
-        for rec in (normal, rtk):
+        self.assert_ok(self.command("restore", "--batch", batch.name, "--yes"))
+        for rec in (first, second):
             self.assertEqual(tree_snapshot(self.path(rec["run_id"])), before[rec["run_id"]])
-        self.assertEqual(tree_snapshot(self.target(rtk)), pub_before)
         for path, snapshot in outside:
             self.assertEqual(tree_snapshot(path), snapshot)
 
@@ -695,17 +712,14 @@ class TestMovesRecoveryAndRestore(CleanupHome):
         rec = self.create()
         _, lines = self.preview()
         before_run = tree_snapshot(self.path(rec["run_id"]))
-        before_pub = tree_snapshot(self.target(rec))
         with mock.patch.object(self.cleanup, "rename_noreplace_at",
                                side_effect=OSError(errno.EXDEV, "fixture cross-device")):
             result = self.apply_lines(lines)
         self.assert_ok(result)
         self.assertIn("different filesystem", result.stdout)
         self.assertEqual(tree_snapshot(self.path(rec["run_id"])), before_run)
-        self.assertEqual(tree_snapshot(self.target(rec)), before_pub)
         batch, _ = self.batch()
         self.assertEqual(list((batch / "runs").iterdir()), [])
-        self.assertEqual(list((batch / "publications").iterdir()), [])
 
     def test_manifest_write_failure_before_move_leaves_canonical_data(self):
         rec = self.create()
@@ -720,49 +734,40 @@ class TestMovesRecoveryAndRestore(CleanupHome):
         self.assertEqual(result.returncode, 1)
         self.assertIn("manifest update failed", result.stdout)
         self.assertTrue(self.path(rec["run_id"]).exists())
-        self.assertTrue(self.target(rec).exists())
         _, manifest = self.batch()
         self.assertEqual(manifest["entries"][0]["state"], "requested")
 
-    def test_crash_after_publication_or_run_rename_recovers_actual_locations(self):
-        for index, crash_after in enumerate(("publication", "run")):
-            with self.subTest(crash_after=crash_after):
-                rec = self.create(index)
-                _, lines = self.preview()
-                real_rename = self.cleanup.rename_noreplace_at
-                def rename_then_die(sfd, src, dfd, dst):
-                    real_rename(sfd, src, dfd, dst)
-                    if src == rec["run_id"] + (".json" if crash_after == "publication" else ""):
-                        raise FixtureCrash()
-                with mock.patch.object(self.cleanup, "rename_noreplace_at", side_effect=rename_then_die):
-                    with self.assertRaises(FixtureCrash):
-                        self.apply_lines(lines)
-                paths = sorted(self.quarantine.glob("*/manifest.json"))
-                path = next(p for p in paths if any(
-                    entry["id"] == rec["run_id"] for entry in json.loads(p.read_bytes())["entries"]))
-                manifest = json.loads(path.read_bytes())
-                entry = next(e for e in manifest["entries"] if e["id"] == rec["run_id"])
-                self.assertEqual(entry["state"], "pending" if crash_after == "publication" else "pub_moved")
-                # Fresh module models restart; status alone must not drive recovery.
-                restarted = load_cleanup()
-                with mock.patch.object(self, "cleanup", restarted), \
-                        mock.patch.object(restarted, "now_epoch", return_value=self.cleanup_now), \
-                        mock.patch.object(restarted, "run_lsof", side_effect=self.closed_lsof), \
-                        mock.patch.object(restarted, "find_lsof", return_value="/usr/sbin/lsof"):
-                    plan = self.command("restore", "--batch", path.parent.name)
-                    self.assertIn("will restore " + rec["run_id"], plan.stdout)
-                    self.assert_ok(self.command("restore", "--batch", path.parent.name, "--yes"))
-                self.assertTrue(self.path(rec["run_id"]).exists())
-                self.assertTrue(self.target(rec).exists())
-                # Keep the second preview restricted to its own newly created run.
-                self.path(rec["run_id"]).rename(self.home / ("already-restored-%d" % index))
-                self.target(rec).unlink()
+    def test_crash_after_run_rename_recovers_actual_locations(self):
+        rec = self.create()
+        saved = tree_snapshot(self.path(rec["run_id"]))
+        _, lines = self.preview()
+        real_rename = self.cleanup.rename_noreplace_at
+
+        def rename_then_die(sfd, src, dfd, dst):
+            real_rename(sfd, src, dfd, dst)
+            raise FixtureCrash()
+
+        with mock.patch.object(self.cleanup, "rename_noreplace_at", side_effect=rename_then_die):
+            with self.assertRaises(FixtureCrash):
+                self.apply_lines(lines)
+        batch, manifest = self.batch()
+        self.assertEqual(manifest["entries"][0]["state"], "pending")
+        self.assertFalse(self.path(rec["run_id"]).exists())
+        # A fresh module models restart; status alone must not drive recovery.
+        restarted = load_cleanup()
+        with mock.patch.object(self, "cleanup", restarted), \
+                mock.patch.object(restarted, "now_epoch", return_value=self.cleanup_now), \
+                mock.patch.object(restarted, "run_lsof", side_effect=self.closed_lsof), \
+                mock.patch.object(restarted, "find_lsof", return_value="/usr/sbin/lsof"):
+            plan = self.command("restore", "--batch", batch.name)
+            self.assertIn("will restore " + rec["run_id"], plan.stdout)
+            self.assert_ok(self.command("restore", "--batch", batch.name, "--yes"))
+        self.assertEqual(tree_snapshot(self.path(rec["run_id"])), saved)
 
     def test_manifest_save_after_move_rolls_back_and_restart_is_idempotent(self):
         rec = self.create()
         _, lines = self.preview()
         run_before = tree_snapshot(self.path(rec["run_id"]))
-        pub_before = tree_snapshot(self.target(rec))
         real_save = self.cleanup.save_manifest
         def fail_moved(fd, manifest):
             if manifest["entries"][0]["state"] == "moved":
@@ -772,32 +777,10 @@ class TestMovesRecoveryAndRestore(CleanupHome):
             result = self.apply_lines(lines)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(tree_snapshot(self.path(rec["run_id"])), run_before)
-        self.assertEqual(tree_snapshot(self.target(rec)), pub_before)
         batch, manifest = self.batch()
-        self.assertEqual(manifest["entries"][0]["state"], "pub_moved")
+        self.assertEqual(manifest["entries"][0]["state"], "pending")
         self.assertIn("RESTORABLE\t0", self.command("restore", "--batch", batch.name).stdout)
         self.assert_ok(self.command("restore", "--batch", batch.name, "--yes"))
-
-    def test_rollback_collision_preserves_quarantined_publication_and_conflicting_destination(self):
-        rec = self.create()
-        pub_bytes = self.target(rec).read_bytes()
-        _, lines = self.preview()
-        real_rename = self.cleanup.rename_noreplace_at
-        def fail_run(sfd, src, dfd, dst):
-            if src == rec["run_id"]:
-                self.target(rec).write_bytes(b"DESTINATION_COLLISION")
-                raise OSError(errno.EXDEV, "fixture run rename failure")
-            return real_rename(sfd, src, dfd, dst)
-        with mock.patch.object(self.cleanup, "rename_noreplace_at", side_effect=fail_run):
-            result = self.apply_lines(lines)
-        self.assertEqual(result.returncode, 1)
-        batch, manifest = self.batch()
-        self.assertEqual(manifest["entries"][0]["state"], "failed")
-        self.assertEqual((batch / "publications" / self.target(rec).name).read_bytes(), pub_bytes)
-        self.assertEqual(self.target(rec).read_bytes(), b"DESTINATION_COLLISION")
-        plan = self.command("restore", "--batch", batch.name)
-        self.assertIn("already exists", plan.stdout)
-        self.assertIn("RESTORABLE\t0", plan.stdout)
 
     def test_changed_quarantine_and_destination_collision_are_not_overwritten(self):
         rec, batch, _ = self.moved()
@@ -816,24 +799,17 @@ class TestMovesRecoveryAndRestore(CleanupHome):
         self.assertIn("already exists", out.stdout)
         self.assertEqual(tree_snapshot(self.home), before)
 
-    def test_restore_capacity_is_partial_no_eviction_then_publication_only_retry(self):
-        rec, batch, _ = self.moved()
-        for index in range(1, 257):
-            report_fixture.write(self.publications / (export_fixture.IDS[index] + ".json"),
-                                 "capacity-sentinel-%d" % index)
-        before = tree_snapshot(self.publications)
-        out = self.command("restore", "--batch", batch.name, "--yes")
-        self.assertEqual(out.returncode, 1)
-        self.assertIn("publication folder full", out.stdout)
-        self.assertTrue(self.path(rec["run_id"]).exists())
-        self.assertFalse(self.target(rec).exists())
-        self.assertTrue((batch / "publications" / self.target(rec).name).exists())
-        self.assertEqual(tree_snapshot(self.publications), before)
-        (self.publications / (export_fixture.IDS[1] + ".json")).unlink()
-        self.assertIn("publication only", self.command("restore", "--batch", batch.name).stdout)
+    def test_restore_historical_normal_only_v1_batch(self):
+        rec, batch, manifest = self.moved()
+        quarantined = tree_snapshot(batch / "runs" / rec["run_id"])
+        self.set_historical_layout(batch, manifest)
+        before = tree_snapshot(self.home)
+        dry = self.command("restore", "--batch", batch.name)
+        self.assert_ok(dry)
+        self.assertIn("RESTORABLE\t1", dry.stdout)
+        self.assertEqual(tree_snapshot(self.home), before)
         self.assert_ok(self.command("restore", "--batch", batch.name, "--yes"))
-        self.assertTrue(self.target(rec).exists())
-        self.assertEqual(len(list(self.publications.glob("*.json"))), 256)
+        self.assertEqual(tree_snapshot(self.path(rec["run_id"])), quarantined)
 
     def test_manifest_untrusted_paths_ignored_and_traversal_id_refused(self):
         rec, batch, manifest = self.moved()
@@ -865,8 +841,7 @@ class TestLocksAndProducerRaces(CleanupHome):
             return real_lock(fd, name, wait)
         with mock.patch.object(self.cleanup, "acquire_lock", side_effect=lock):
             self.assert_ok(self.apply_lines(lines))
-        self.assertEqual(order, [
-            (".transaction.lock", 10), (".reconcile.lock", 10), (".lock", 2), (".capacity.lock", 5)])
+        self.assertEqual(order, [(".transaction.lock", 10), (".lock", 2)])
         batch, _ = self.batch()
         self.assert_ok(self.command("restore", "--batch", batch.name, "--yes"))
         _, lines = self.preview()
@@ -876,7 +851,7 @@ class TestLocksAndProducerRaces(CleanupHome):
         self.assert_ok(result)
         self.assertIn("Moved: 0", result.stdout)
         self.assertIn("lock is held", result.stdout)
-        self.assertTrue(self.target(rec).exists())
+        self.assertTrue(self.path(rec["run_id"]).exists())
 
     def test_foreign_transaction_lock_blocks_entire_batch_bounded(self):
         self.create()
@@ -889,47 +864,8 @@ class TestLocksAndProducerRaces(CleanupHome):
         self.assertIn("busy", result.stderr)
         self.assertEqual(list(self.quarantine.glob("*/manifest.json")), [])
 
-    def test_stale_reconcile_probe_does_not_resurrect_quarantined_run(self):
-        rec = self.create()
-        _, lines = self.preview()
-        real_probe = self.mod._probe_run_folder
-        applied = []
-        def probe(fd, name):
-            result = real_probe(fd, name)
-            if name == rec["run_id"] and not applied:
-                applied.append(self.apply_lines(lines))
-            return result
-        with mock.patch.object(self.mod, "_probe_run_folder", side_effect=probe):
-            self.mod.reconcile_publications()
-        self.assertEqual(len(applied), 1)
-        self.assert_ok(applied[0])
-        self.assertFalse(self.path(rec["run_id"]).exists())
-        self.assertFalse(self.target(rec).exists())
-        batch, _ = self.batch()
-        self.assertTrue((batch / "runs" / rec["run_id"]).exists())
-        self.assertTrue((batch / "publications" / self.target(rec).name).exists())
-
-    def test_reconcile_relists_under_lock_after_restore_not_stale_known_names(self):
-        rec, batch, _ = self.moved()
-        pub = (batch / "publications" / self.target(rec).name).read_bytes()
-        real_list = self.mod._list_run_names
-        listings = []
-        def list_then_restore(fd):
-            result = real_list(fd)
-            listings.append(result)
-            if len(listings) == 1:
-                self.assertNotIn(rec["run_id"], result[0])
-                self.assert_ok(self.command("restore", "--batch", batch.name, "--yes"))
-            return result
-        with mock.patch.object(self.mod, "_list_run_names", side_effect=list_then_restore):
-            counts = self.mod.reconcile_publications()
-        self.assertGreaterEqual(len(listings), 2)
-        self.assertIn(rec["run_id"], listings[1][0])
-        self.assertEqual(counts["withdrawn"], 0)
-        self.assertEqual(self.target(rec).read_bytes(), pub)
-
     def test_waiting_finish_reloads_canonical_path_after_quarantine(self):
-        rec = self.create(mode="normal")
+        rec = self.create()
         _, lines = self.preview()
         run = self.path(rec["run_id"])
         fd = os.open(run / ".lock", os.O_RDWR)
@@ -959,7 +895,6 @@ class TestLocksAndProducerRaces(CleanupHome):
         self.assertIn("PRODUCER_STATUS 1", stdout)
         self.assertIn("run record not found", stderr)
         self.assertFalse(run.exists())
-        self.assertFalse(self.target(rec).exists())
         batch, _ = self.batch()
         self.assertTrue((batch / "runs" / rec["run_id"] / "run.json").exists())
 
@@ -1053,7 +988,7 @@ class TestReportCleanupMenu(menu_fixture.BaseHomeTestCase):
                     {"args": ["restore", "--batch", BATCH], "stdin": ""},
                     {"args": ["restore", "--batch", BATCH, "--yes"], "stdin": ""},
                 ])
-                self.assertIn("Clean run reports and private RTK data (recoverable)", out)
+                self.assertIn("Clean run reports (recoverable)", out)
                 self.assertIn("ALL workspaces", out)
                 for marker in ("CANDIDATE\t", "BATCH\t", "RESTORABLE\t"):
                     self.assertNotIn(marker, out)
@@ -1148,12 +1083,13 @@ class TestReportCleanupMenu(menu_fixture.BaseHomeTestCase):
                                   env=self.menu_env(), stdin=subprocess.DEVNULL)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("COPILOT_REPORT_CLEANUP_HELPER", result.stdout)
-        self.assertIn("Clean run reports and private RTK data", result.stdout)
+        self.assertIn("Clean run reports (menu `r`", result.stdout)
         self.assertEqual(self.calls(), [])
         self.assertFalse(os.path.exists(self.copilot_log))
 
 
 class TestReportCleanupDistribution(menu_fixture.BaseHomeTestCase):
+    physical_home = True
     _resolved_helper_path = menu_fixture.TestHelperResolution._resolved_helper_path
 
     def test_fake_prefix_install_modes_and_uninstall_preserve_report_quarantine(self):

@@ -1183,10 +1183,14 @@ class TestRequestPricingConfigInstall(BaseHomeTestCase):
             self.assertEqual(f.read(), target_contents)
 
     def test_uninstall_does_not_remove_request_pricing_config(self):
+        # A successful uninstall must not traverse symlinked ancestors (e.g. /var).
+        self.home = os.path.realpath(self.home)
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stderr)
         destination = self.request_pricing_path()
+        launcher = os.path.join(self.home, ".local", "bin", "copilot-s")
         self.assertTrue(os.path.isfile(destination))
+        self.assertTrue(os.path.lexists(launcher))
 
         with open(destination, "rb") as f:
             original_contents = f.read()
@@ -1196,6 +1200,7 @@ class TestRequestPricingConfigInstall(BaseHomeTestCase):
 
         result = self.run_uninstall()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(os.path.lexists(launcher))
         self.assertTrue(os.path.isfile(destination))
         with open(destination, "rb") as f:
             self.assertEqual(f.read(), original_contents)
@@ -1203,6 +1208,7 @@ class TestRequestPricingConfigInstall(BaseHomeTestCase):
 
 class TestModelRefreshDistribution(BaseHomeTestCase):
     def test_install_modes_ship_helper_catalog_routes_and_preserve_local_data_on_uninstall(self):
+        self.home = os.path.realpath(self.home)
         state_dir = os.path.join(self.home, ".copilot", "model-refresh")
         generated = os.path.join(self.home, ".copilot", "instructions",
                                  "copilot-toolkit-model-routing.instructions.md")

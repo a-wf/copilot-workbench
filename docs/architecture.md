@@ -29,8 +29,6 @@ flowchart TB
         REPORTS["Task usage reports (Markdown)\ndefault: ~/Desktop/CopilotTaskReports\noverride: $COPILOT_TASK_REPORTS_DIR"]
         SR["bin/copilot-session-report.py\n(per-launch run records)"]
         RUNS["~/.copilot/session-reports/runs/<run-id>/\nrun.json + private raw/ (0700/0600)"]
-        RTKPLUG["bin/copilot-s-rtk-plugin\n(session-local PreToolUse hook, --rtk only)"]
-        RTK["rtk 1.2.0\n(isolated per-launch RTK_* paths)"]
     end
 
     CS -->|"launches, sets COPILOT_OTEL_* env"| COPILOT
@@ -38,10 +36,6 @@ flowchart TB
     SR --> RUNS
     OTEL -->|"own launch file only"| SR
     SR -->|"imports cache-only official pricing"| HELPER
-    CS -.->|"--rtk: --plugin-dir"| RTKPLUG
-    COPILOT -.->|"Bash PreToolUse"| RTKPLUG
-    RTKPLUG -.->|"rtk hook copilot"| RTK
-    RTK -.->|"history.db / tee / recall"| RUNS
     COPILOT -->|writes spans| OTEL
     COPILOT -->|writes events| EVENTS
     CS -->|"on exit: ingest --session-id --task KEY"| HELPER
@@ -94,83 +88,16 @@ replace or fork `copilot`; it manages metadata *around* invocations of it:
   launch, `finish` after the task ingest and before the keep/rename/delete
   prompt). The record links the launch to its session only on exact
   evidence (resumed id or the strict single-new-directory detection,
-  cross-checked with the hook's `session_id` and the launch's own OTEL
-  conversation ids) and prices that session's chat spans from the launch's
+  cross-checked with the launch's own OTEL conversation ids) and prices that session's chat spans from the launch's
   own OTEL file once, with the task reporter's cache-only official pricing
   functions (imported, bytecode writing disabled). `--usage-output-file`
   is added into the run's private folder unless the caller passed one.
-- **RTK mode (`--rtk`)** — a per-invocation flag (never persisted).
-  `copilot-session-report.py preflight` (read-only) runs before the menu;
-  `start` repeats it, smoke-tests the real `rtk hook copilot` against an
-  isolated preflight database, and returns the run's isolated `RTK_*`
-  paths. `copilot-s` then clears every inherited `RTK_*` variable, exports
-  only those paths (plus `COPILOT_S_RUN_DIR` and the pinned
-  `COPILOT_S_RTK_BIN`) and adds `--plugin-dir bin/copilot-s-rtk-plugin`.
-  The plugin's Claude-compatible `PreToolUse`/`Bash` hook
-  (`hooks/copilot-s-rtk-hook.py`) rewrites only allowlisted plain test/build
-  commands, accepts RTK's answer only if it is exactly `rtk <command>`,
-  never emits a permission decision for a rewrite, denies (fail closed) when
-  RTK fails, and appends a content-free decision line (with the hook's
-  `session_id`) to the run folder. Any RTK-mode setup failure exits before
-  `copilot` starts.
-- **Automatic RTK publication (`~/.copilot/copilot-s-rtk-export/v1/runs/<run-id>.json`)**
-  — one numeric-only file per RTK-mode launch (schema
-  `copilot-s.rtk-launch` v1, ≤ 16 KiB, `0700` folders / `0600` files, temp
-  file + `os.replace` after exact-contract validation; symlinked,
-  foreign-owned or group/world-writable folders or existing files refused,
-  never repaired). Three writers, all in `copilot-session-report.py`:
-  (1) the launch-scoped **publisher** (`rtk-publisher`, internal): after a
-  successful RTK `start`, `copilot-s` starts it in the background right
-  before `copilot` with `--parent-pid $$`; it leads its own process group,
-  ignores SIGINT, exits on SIGTERM/SIGHUP or when `getppid()` no longer
-  equals the launcher, and every ~30 s (first after ~2 s) evaluates the
-  link from the run's own hook log and per-run OTEL file (incremental
-  `_EvidenceTail` readers: no-follow, descriptor-checked, ≤ 64 MiB, only
-  complete lines, sticky "unusable"), runs one bounded `rtk gain --format
-  json` (re-validated recorded binary, private `RTK_*` paths only, 15 s /
-  1 MiB, child in the publisher's group, cancelled via a signal wake-up
-  pipe) and, under the run lock with a re-read of the record, writes the
-  active file unless the run is finalized. Any failure skips the write (no
-  fresher `published_at` is invented). `copilot-s` stops it (SIGTERM to
-  group + PID, ≤ 5 s, then SIGKILL) and reaps it (`wait`) right after
-  `copilot` exits and again before `finish` and on exit, so RTK calls never
-  overlap and no active result follows the final one. (2) **`finish`**
-  publishes the stored final statistics (no extra RTK run) while still
-  holding the run lock; failures never affect the canonical record, output
-  or exit status. (3) **`start`** (any mode) runs one bounded, resumable
-  reconciliation slice (`reconcile_publications`: ≤ 256 run folders probed
-  by metadata in run-id order after a persisted cursor, ≤ 32 records
-  loaded, ~1 s budget, non-waiting lock; RTK never run) that (re)publishes
-  finalized RTK runs finalized within 14 days whose file is missing or older
-  than the record/hook log (backfill never evicts and adds new files only
-  below 128), withdraws files not rewritten for 14 days, files of non-publishable
-  records and (default reports root only) of deleted run folders, and
-  removes stale temp files. Capacity: at most 256 files; every write runs
-  under `v1/.capacity.lock` (`write_publication`), and a publisher or
-  `finish` write that needs a new file at the cap first evicts the oldest
-  contract-valid *finalized* publications by `finalized_at`
-  (`_evict_oldest_finalized`: no-follow, descriptor-checked reads, identity
-  re-checked before unlinking by exact name); active publications are never
-  evicted, so with all 256 active the write fails closed. Only the
-  sanitized cache file is removed. Run records are read through
-  `load_run_for_export` (no-follow, descriptor-checked, 8 MiB-bounded),
-  never the canonical `load_run`. Session links are computed separately
-  from (and never widening) the canonical `resolve_session` link: only
-  `launcher-selected-resume` or `single-conversation-id-in-own-otel-file`
-  (`_link_from_evidence` while active). A finalized run — whose record
-  holds an OTEL status word instead of the path after `finish` — uses
-  `_finalized_session_link`: the stored canonical link must be confirmed
-  with exactly one of those two bases and agree with the stored evidence
-  counters (`hook_session_ids`/`otel_conversation_ids` ≤ 1,
-  `other_ids_ignored` = 0, clean OTEL diagnostics, clean stored hook
-  summary; missing/invalid counters never read as 0) and with a fresh
-  secure scan of the run's hook log; a stored `unique-new-session-dir`
-  basis therefore publishes `unknown` once finalized (documented
-  limitation). Directory discovery never yields a link and any conflict or
-  malformed record gives `unknown`. Run records, reports, history and
-  accounting are never modified. Consumers (e.g. the Agentic Watcher macOS
-  app) read the files passively; publications carry no sub-agent → launch
-  proof and a linked launch is not proof that a process is alive.
+- **Supported run records** — new records are always mode `normal`
+  (schema v1, unchanged lifecycle). A record of any other mode is
+  unsupported and never changed: `launch`, `finish` and `mark-outcome`
+  refuse it before taking the run lock or writing anything, `start --mode`
+  accepts only `normal`, and `session`/`compare` skip such records and
+  report `unsupported_run_records`.
 - **Task ID resolution** — on session start/resume/exit, it tries to
   extract a conservative `KEY-123`-style ID (`[A-Z][A-Z0-9]+-[0-9]+`) from
   the current git branch, falling back to the resumed session's stored
@@ -231,25 +158,28 @@ replace or fork `copilot`; it manages metadata *around* invocations of it:
   (all workspaces; finalized `completed`/`copilot-error`/`interrupted`
   runs with a strictly valid, consistent record, ≥24h old unless the
   opt-in `--include-recent` marks every candidate line, plain private
-  bounded trees, a matching RTK publication only, not open per a system
+  bounded trees, `normal` mode only, not open per a system
   `lsof` given every file and folder explicitly), then `apply` with exactly
   the previewed `run-id`+fingerprint pairs after a typed `yes`, plus
   read-only `list` and `restore --batch B [--yes]`. Apply takes the
-  quarantine's `.transaction.lock`, then the producer's
-  `v1/.reconcile.lock` (whole batch), each `runs/<id>/.lock` and
-  `v1/.capacity.lock` (global, last) — the producer's own lock order — and
-  re-validates the fingerprint under them; the open-file check exempts only
-  its own verified run-lock descriptor (pid, fd, inode). It renames the
-  publication, then the whole run folder (no-replace, same filesystem) into
-  `~/.copilot/copilot-s-report-quarantine/<batch>/` with a durable,
-  bounded `manifest.json` (`pending` → `pub_moved` → `moved`); restore
-  moves the run folder back first, then the publication, and never
-  overwrites. Source paths come only from the home directory and the
-  validated run id. Producer writers re-read the record by its canonical
-  path after taking the run lock, and reconciliation re-lists run folders
-  under its lock before sweeping, so a moved run is never written to or
-  republished and a restored one is not withdrawn. Nothing is deleted and
-  no disk space is freed.
+  quarantine's `.transaction.lock`, then each `runs/<id>/.lock` (the
+  producer's lock) and re-validates the fingerprint under them; the
+  open-file check exempts only its own verified run-lock descriptor (pid,
+  fd, inode). It renames the whole run folder (no-replace, same
+  filesystem) into `~/.copilot/copilot-s-report-quarantine/<batch>/runs/`
+  with a durable, bounded `manifest.json` (`pending` → `moved`); restore
+  moves it back and never overwrites. Source paths come only from the home
+  directory and the validated run id. Producer writers re-read the record
+  by its canonical path after taking the run lock, so a moved run is never
+  written to. Nothing is deleted and no disk space is freed.
+  **Historical batches:** batches written by earlier versions have the same
+  manifest format plus an extra folder (`LEGACY_BATCH_DIR`) and a null
+  per-entry field; fingerprints keep the same v1 layout, so existing
+  normal-only batches restore and purge as before. A batch whose extra
+  folder is not an empty private plain folder, or whose manifest records a
+  run of an unsupported mode or a non-null historical field, is refused as
+  a whole by `restore`, `purge-preview` and `purge` (never partially) and
+  shown as unsupported/unreadable by `list`.
 
 - **Permanent quarantine purge** — menu `x` (sessions; session list and
   the no-sessions menu) and submenu `r` → `4` (run reports) shell out to
@@ -262,10 +192,11 @@ replace or fork `copilot`; it manages metadata *around* invocations of it:
   builds a read-only plan: no purge journal; the helper adapter's strict
   purge-only manifest validation (fully settled: only `moved`/`skipped`,
   ≥1 moved; sessions also require a finished session-list update and the
-  configured state dir/session list; reports require consistent
-  `fingerprint`/`tree_fp`/`pub_fp`/mode) and the existing fingerprint
-  checks of every moved payload (`fingerprint_dir`; `scan_run_tree` +
-  `read_publication`), exact top-two-level layout; a descriptor-relative,
+  configured state dir/session list; reports require a consistent
+  `fingerprint`/`tree_fp`, mode `normal` and no non-empty historical extra
+  folder) and the existing fingerprint checks of every moved payload
+  (`fingerprint_dir`; `scan_run_tree`), exact top-two-level layout (the
+  empty historical extra folder, if present, is part of it); a descriptor-relative,
   no-follow, bounded inventory (plain single-link files and plain folders,
   owner-only writable, no special bits/immutable flags, no repeated folder,
   same `st_dev` and same mount — macOS `fstatfs` fsid/mount-on path with an
@@ -279,8 +210,7 @@ replace or fork `copilot`; it manages metadata *around* invocations of it:
   120 s, no bypass), then — under the session-list `flock` (sessions; now
   also held by `restore` while moving) or the quarantine
   `.transaction.lock` (reports; held by `apply`/`restore` throughout; the
-  reconcile/run/capacity locks only guard canonical paths the purge never
-  opens) — rebuilds the plan and requires the same digest. It then links a
+  run lock only guards canonical paths the purge never opens) — rebuilds the plan and requires the same digest. It then links a
   journal `<quarantine>/.purge/<batch>.json` (`started`, no-replace),
   deletes bottom-up via `unlinkat`/`rmdir` relative to parent descriptors
   after re-checking each entry's snapshot metadata and the binding of every
@@ -941,6 +871,119 @@ layers confirmed local overrides on top of them.
   task-tool parameters; omitting a field is the only way to leave the
   native value in effect, and all of this is instruction guidance, not an
   enforced runtime guarantee.
+
+## 5. Install and uninstall
+
+`scripts/install.sh` symlinks (or `--copy`-copies) the managed inventory —
+the commands/libraries into the prefix, the agents, orchestrator
+instructions, routing defaults and model role catalog into `~/.copilot` —
+and records each destination in `~/.copilot-cli-toolkit/install-manifest.txt`.
+
+- A real install holds the exclusive `flock` shared with the uninstaller
+  (`~/.copilot-cli-toolkit/.uninstall.lock`, taken on fd 8 by a short
+  python3 child after checking it is your single-linked regular,
+  non-symlink lock file, checked again after locking) for its whole run,
+  refuses while it is busy or an uninstall journal is pending, and
+  re-checks it (same inode still at the lock path, single-linked) before
+  every change; a mismatch stops the install.
+- A destination that is already exactly what it would create (the right
+  symlink, or a managed copy identical to the source) is left as is. A
+  previous toolkit-managed file or symlink is replaced (`rm -f`, never
+  recursive; a folder at a managed path is backed up instead); a
+  pre-existing unmanaged entry is moved to its own fresh folder
+  `~/.copilot-cli-toolkit/backups/<ts>-<random>/<path>` (`mktemp -d`, so a
+  second backup in the same second can never overwrite an earlier one;
+  indexed in `backup-manifest.txt`, the restore source; older
+  `backups/<ts>/` records stay valid). The new symlink or copy is then
+  created without replacing anything (`ln -s`; a python3
+  `O_CREAT|O_EXCL|O_NOFOLLOW` copy, also for the copy-once pricing configs):
+  if something appeared at the destination meanwhile, the install stops
+  instead of overwriting it and drops that path from the manifest (atomic
+  rewrite), so a re-run backs it up instead of replacing it. Every copy
+  (and copy-once pricing config) is bound to a private pending placement
+  record `~/.copilot-cli-toolkit/install-pending.json`: the destination is
+  recorded before the exclusive create, its device/inode right after it
+  (before any byte is written), and the record is cleared once the copy is
+  complete and recorded in the manifest. If an install stops in between,
+  the next run clears the record when that path is gone; if anything is
+  there — even the recorded inode — it refuses before changing anything and
+  names the path (remove the incomplete copy yourself, or remove the record
+  if it is your own file, then re-run). The leftover is never removed,
+  modified or backed up automatically, so this recovery has no
+  check-then-delete window.
+
+`scripts/uninstall.sh` is a thin wrapper around
+`scripts/toolkit_uninstall.py` (Python, stdlib only):
+
+- **Positive identification.** A manifest entry is removed only if it is
+  part of the *current* inventory (`MANAGED_BIN_TOOLS` in any prefix,
+  `MANAGED_COPILOT_FILES` in `~/.copilot`, this checkout's
+  `agents/*.agent.md` in `~/.copilot/agents` — kept in sync with
+  `install.sh`) and, on disk, is an exact symlink to this checkout's source
+  path or a regular file you own that is byte-identical to it, with the
+  identity (device, inode, mode, size, mtime, ctime) recorded in the
+  journal when the plan was made. Every other entry is left in place with a
+  diagnostic and stays in the manifest; a listed path that no longer exists
+  is just dropped from the manifest.
+- **Removal.** Each path is opened from `/` one folder at a time with
+  `O_NOFOLLOW`. The entry must still have the recorded identity and
+  provenance; it is then renamed with an atomic no-replace rename (macOS
+  `renameatx_np`, Linux `renameat2`; unavailable → refuse before writing
+  anything) to a random name in the same folder (recorded in the journal
+  first), verified again there (identity without ctime, content or link
+  target) and unlinked. Anything else that was moved is renamed back
+  (no-replace) or, if its name was taken meanwhile, kept under the random
+  name and reported. Works on any filesystem; nothing is retained.
+- **Journal before mutation, never trusted on its own.**
+  `uninstall-journal.json` (atomic, must stay `0600`) records the plan, the
+  restore choice and each entry's state (`planned` → `removing` (random
+  name) → `removed`, or `absent`/`left`; restore `pending` →
+  `restored`/`conflict`/`unavailable`/`failed`) before the first change and
+  after every step. On resume it must match the current install manifest
+  (every path that can still be acted on is listed there, and every listed
+  path is in the journal), this checkout's inventory (sources recomputed)
+  and `backup-manifest.txt` (backup paths recomputed); any mismatch refuses
+  the whole run. A retry never removes a new file at a path: a `planned` or
+  interrupted entry is removed only while the original identity (including
+  ctime) is at the path, or while the moved entry is still under its
+  recorded random name and verifies.
+- **Lock.** The installer's lock, checked before and after `flock` and
+  re-checked before every change (each journal save, rename, unlink,
+  create and finish step); a replaced or re-linked lock stops the run at
+  that step with a consistent journal.
+- **Restore = move the backup back.** `--restore-backups` restores the
+  latest backup record of a removed/absent managed path only if the record
+  is exactly where the installer puts backups and the backup is a regular
+  file or symlink you own: the backup entry itself is renamed with an
+  atomic no-replace rename (`renameatx_np`/`renameat2`, folder descriptors
+  opened without following symlinks, the entry itself never followed) from
+  its backup folder into the destination folder. Nothing is written or
+  copied, so no other process's writes can mix in and nothing is left
+  over; the original returns with its content, mode and times, and the
+  backup is consumed (its `backup-manifest.txt` line stays as history).
+  The backup's identity and symlink target are recorded in the journal
+  before the move; it is `restored` only if what arrived matches them
+  (ctime excluded, a rename may change it), otherwise it is moved back
+  (no-replace) and reported as a `conflict`, or, if that is impossible,
+  left and reported — never deleted. A retry counts an interrupted restore
+  as done only when the backup is gone and the recorded backup is at the
+  destination. Fail closed (`conflict`/`unavailable`, nothing moved,
+  backup kept, restore by hand): something already at the destination
+  (even a dangling symlink), a backup on another filesystem than the
+  destination (`EXDEV` included), a missing destination folder, a missing
+  or changed backup, misplaced records, folders and special files. I/O
+  errors are `failed` and keep the journal for a retry (exit 1).
+- **Finish.** With nothing pending, the manifest is rewritten atomically to
+  keep only the entries left in place (or removed if none remain) and the
+  journal is removed. `--dry-run` reads only and writes nothing.
+- **Residual risks (accepted).** POSIX has no "unlink only if this name
+  still refers to that file": another process running as you could replace
+  the random-named entry between its last check and `unlink(2)`, and the
+  replacement would be deleted. An advisory lock found by path cannot stop
+  a process that replaces the lock file: a second install/uninstall could
+  then lock the replacement, and the re-checks stop this run only at its
+  next step, so one step may overlap. Results such as `restored` describe
+  the moment they were checked.
 
 ## Known limitations
 

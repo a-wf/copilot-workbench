@@ -14,22 +14,24 @@ confirmed `purge` deletes (one batch, nothing automatic).
 
 Scope (fixed paths below the account home; nothing else is ever touched):
   - canonical run reports ~/.copilot/session-reports/runs/<run-id>/ — the
-    whole per-launch folder: run.json, hook-events.jsonl and the private
-    raw/ folder (Copilot's usage file, and for RTK launches RTK's own
-    history DB, tee/recall stores, config and preflight folders);
-  - for RTK launches, the run's own public publication
-    ~/.copilot/copilot-s-rtk-export/v1/runs/<run-id>.json.
+    whole per-launch folder: run.json and the private raw/ folder
+    (Copilot's usage file).
   Every workspace/directory is covered: run records do not store the
   working directory, so there is no current-directory filter. Never
-  touched: the global RTK database/config, Copilot's session-state, logs
-  and OTEL files (paths recorded inside run.json are never used as
-  targets), publications without a run report, and run reports under a
+  touched: Copilot's session-state, logs and OTEL files (paths recorded
+  inside run.json are never used as targets), any other folder below
+  ~/.copilot, run records of an unsupported mode, and run reports under a
   custom COPILOT_SESSION_REPORTS_DIR (preview/apply refuse to run while it
   points anywhere else than the default root). Source paths are derived only
   from the home directory and a validated run id.
 
 Quarantine: ~/.copilot/copilot-s-report-quarantine/<batch>/ (0700) with
-  runs/<run-id>/, publications/<run-id>.json and manifest.json.
+  runs/<run-id>/ and manifest.json. Historical batches written by earlier
+  versions also contain an extra folder (LEGACY_BATCH_DIR); such a batch is
+  restored and purged normally only while that folder is EMPTY and every
+  manifest entry is a supported (normal-mode) run with no historical
+  non-null field — otherwise the whole batch is refused and left untouched
+  (never partially restored or purged).
 
 Subcommands (stdlib only):
   preview [--include-recent]
@@ -44,8 +46,8 @@ Subcommands (stdlib only):
   list     Read-only list of quarantine batches ("BATCH<TAB><batch>" lines).
   restore --batch B [--yes]
            Without --yes: read-only restore plan ("RESTORABLE<TAB><n>").
-           With --yes: moves unchanged quarantined runs/publications back
-           with a no-replace rename; refuses collisions and changed data.
+           With --yes: moves unchanged quarantined runs back with a
+           no-replace rename; refuses collisions and changed data.
            A batch with a purge journal (see below) is always refused.
   purge-list
            Read-only: every batch with its purge status, plus
@@ -55,14 +57,14 @@ Subcommands (stdlib only):
            reclaimable space of ONE batch ("PURGE_SNAPSHOT" machine line).
   purge --batch B [--snapshot DIGEST]
            PERMANENTLY deletes ONE fully settled batch (every entry "moved"
-           or "skipped", at least one moved; every moved run folder and
-           publication unchanged since it was quarantined) after the exact
-           phrase "PURGE reports <batch> <snapshot id>" is typed on the real
+           or "skipped", at least one moved; every moved run folder
+           unchanged since it was quarantined) after the exact phrase
+           "PURGE reports <batch> <snapshot id>" is typed on the real
            terminal. Holds the quarantine .transaction.lock (which apply and
            restore hold for their whole run) for the destructive phase; the
-           reconcile/run/capacity locks only guard canonical paths a purge
-           never touches. Implemented by copilot_quarantine_purge.py next to
-           this file (full protocol, journal, platform limits there).
+           run lock only guards canonical paths a purge never touches.
+           Implemented by copilot_quarantine_purge.py next to this file
+           (full protocol, journal, platform limits there).
 
 Eligibility (fail closed on anything unexpected, regardless of age):
   - folder name is a lowercase v4 UUID; the folder, every directory and
@@ -71,34 +73,25 @@ Eligibility (fail closed on anything unexpected, regardless of age):
     at most MAX_TREE_ENTRIES entries and MAX_TREE_DEPTH levels;
   - run.json (<= 8 MiB, read without following symlinks) has schema
     copilot-s.session-run with integer (not boolean) schema_version 1, the
-    folder's run id, mode normal|rtk, a known launch kind, state
+    folder's run id, mode normal, a known launch kind, state
     completed|copilot-error|interrupted consistent with copilot_outcome,
     state_reason and an integer exit_code 0..255, and valid UTC
     created_at <= launched_at <= ended_at <= finalized_at. Incomplete
-    (active or never finalized), report-failure, RTK preflight-failed,
-    unknown and malformed records are always kept;
+    (active or never finalized), report-failure, unknown, unsupported-mode
+    and malformed records are always kept;
   - finalized, and every entry last changed, at least 24h ago (opt-in
     --include-recent waives only that minimum age; nothing may be in the
     future);
-  - an RTK publication, if present, is a private regular single-link file
-    <= 16 KiB of schema copilot-s.rtk-launch v1 for the same RTK run; a
-    publication next to a normal-mode run keeps the run, and one with a
-    future modification/change time always keeps it (any policy);
   - its run id is not in the current environment;
   - a supported open-file check (a system lsof, macOS/Linux) positively
-    reports that no process has the run folder, any entry below it or its
-    publication open. Unavailable/failed/timed-out/ambiguous checks keep it.
+    reports that no process has the run folder or any entry below it open.
+    Unavailable/failed/timed-out/ambiguous checks keep it.
 
 Apply lock order (all bounded waits; the kernel releases flocks if a holder
-dies): quarantine .transaction.lock -> v1/.reconcile.lock (whole batch) ->
-runs/<run-id>/.lock -> v1/.capacity.lock (global, last). The producer
-(copilot-session-report.py) writes run records and publications only while
-holding the run lock and re-reads the record by its canonical path after
-acquiring it, reconciliation publishes only under the reconcile lock, and
-every publication write holds the capacity lock — so no producer can
-recreate a publication or write into a run folder once it was moved.
-The publication is moved before the run folder (and back after it on
-restore), so a publication is never left in place without its run.
+dies): quarantine .transaction.lock -> runs/<run-id>/.lock. The producer
+(copilot-session-report.py) writes run records only while holding the run
+lock and re-reads the record by its canonical path after acquiring it, so
+no producer can write into a run folder once it was moved.
 """
 
 import argparse
@@ -122,12 +115,11 @@ from collections import Counter
 
 RUN_SCHEMA = "copilot-s.session-run"
 RUN_SCHEMA_VERSION = 1
-PUBLICATION_SCHEMA = "copilot-s.rtk-launch"
-PUBLICATION_SCHEMA_VERSION = 1
-MODES = ("normal", "rtk")
+# The only supported run-record mode; records of any other mode are kept
+# (never quarantined) and manifests mentioning one are refused as a whole.
+MODES = ("normal",)
 LAUNCH_KINDS = ("new", "resume")
 FINAL_STATES = ("completed", "copilot-error", "interrupted")
-PUBLICATION_RECORD_STATES = ("active-unfinalized", "finalized")
 
 RUN_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 BATCH_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$")
@@ -137,12 +129,14 @@ SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 
 # Fixed locations below the account home (never configurable).
 REPORTS_CHAIN = (".copilot", "session-reports", "runs")
-EXPORT_CHAIN = (".copilot", "copilot-s-rtk-export", "v1")
-PUBLICATION_RUNS_DIR = "runs"
-PUBLICATION_SUFFIX = ".json"
 QUARANTINE_CHAIN = (".copilot", "copilot-s-report-quarantine")
 BATCH_RUNS_DIR = "runs"
-BATCH_PUBLICATIONS_DIR = "publications"
+# Historical batch layout compatibility: batches written by earlier versions
+# always contain this extra folder. It is accepted ONLY when it is an empty,
+# private, plain folder (a purge removes it with the batch); a batch whose
+# extra folder holds anything is refused as a whole. New batches never
+# create it.
+LEGACY_BATCH_DIR = "publications"
 MANIFEST_FILE = "manifest.json"
 MANIFEST_KIND = "copilot-s.report-quarantine"
 MANIFEST_VERSION = 1
@@ -150,9 +144,6 @@ MANIFEST_VERSION = 1
 RUN_RECORD_FILE = "run.json"
 RUN_LOCK_NAME = ".lock"                    # copilot-session-report.py run_lock
 TRANSACTION_LOCK_NAME = ".transaction.lock"
-RECONCILE_LOCK_NAME = ".reconcile.lock"    # copilot-session-report.py RECONCILE_LOCK_NAME
-CAPACITY_LOCK_NAME = ".capacity.lock"      # copilot-session-report.py PUBLICATION_CAPACITY_LOCK_NAME
-PUBLICATION_MAX_FILES = 256                # copilot-session-report.py PUBLICATION_MAX_FILES
 
 MIN_AGE_SECONDS = 24 * 3600
 INCLUDE_RECENT_MARKER = "include-recent"
@@ -160,13 +151,11 @@ CANDIDATE_TAG = "CANDIDATE"
 
 # Bounds.
 RUN_RECORD_MAX_BYTES = 8 * 1024 * 1024
-PUBLICATION_MAX_BYTES = 16 * 1024
 MANIFEST_MAX_BYTES = 4 * 1024 * 1024
 STDIN_MAX_BYTES = 64 * 1024
 MAX_LISTED_NAMES = 100000
 MAX_BATCH_ENTRIES = 100
 MAX_LISTED_BATCHES = 1000
-MAX_PUBLICATION_COUNT_SCAN = PUBLICATION_MAX_FILES * 4
 MAX_TREE_ENTRIES = 4096
 MAX_TREE_DEPTH = 16
 READ_BUDGET_BYTES = 512 * 1024 * 1024
@@ -175,13 +164,15 @@ APPLY_TIME_BUDGET_SECONDS = 900
 LSOF_TIMEOUT_SECONDS = 15
 LSOF_MAX_PATHS = 200
 TRANSACTION_LOCK_WAIT_SECONDS = 10
-RECONCILE_LOCK_WAIT_SECONDS = 10
 RUN_LOCK_WAIT_SECONDS = 2
-CAPACITY_LOCK_WAIT_SECONDS = 5
 REASON_MAX_CHARS = 300
 
-ENTRY_STATES = ("requested", "skipped", "pending", "pub_moved", "moved", "failed",
+ENTRY_STATES = ("requested", "skipped", "pending", "moved", "failed",
                 "restoring", "run_restored", "restored")
+# Historical manifest-entry fields that must be null when present (earlier
+# versions always wrote them); a non-null value makes the manifest
+# unsupported. New entries never write them.
+LEGACY_NULL_ENTRY_KEYS = ("pub_fp",)
 
 # Permanent purge (purge-* subcommands only). The engine is loaded lazily
 # from this file's real directory, so every other subcommand works without
@@ -189,8 +180,8 @@ ENTRY_STATES = ("requested", "skipped", "pending", "pub_moved", "moved", "failed
 PURGE_ENGINE_FILE = "copilot_quarantine_purge.py"
 PURGE_CONTROL_DIR = ".purge"
 PURGE_MANIFEST_KEYS = frozenset(["kind", "version", "batch", "created_at", "include_recent", "entries"])
-PURGE_ENTRY_KEYS = frozenset(["id", "fingerprint", "state", "reason", "mode", "tree_fp", "pub_fp", "bytes",
-                              "finalized_at"])
+PURGE_ENTRY_KEYS = frozenset(["id", "fingerprint", "state", "reason", "mode", "tree_fp", "bytes",
+                              "finalized_at"] + list(LEGACY_NULL_ENTRY_KEYS))
 
 REASON_GONE = "run folder no longer exists"
 REASON_UNSAFE = "unsafe folder or file (symlink, owner, permissions, links, type or filesystem)"
@@ -201,8 +192,8 @@ REASON_TOO_LARGE = "too many files or folders to inspect safely"
 REASON_TOO_DEEP = "folder nesting too deep to inspect safely"
 REASON_NO_RECORD = "no run.json (not a run report)"
 REASON_RECORD_TOO_LARGE = "run.json too large"
-REASON_MALFORMED = "run.json malformed or not a supported run record"
-REASON_ACTIVE = "not finalized (active launch, interrupted launcher or failed RTK preflight)"
+REASON_MALFORMED = "run.json malformed or not a supported run record (kept, never changed)"
+REASON_ACTIVE = "not finalized (active or interrupted launch)"
 REASON_REPORT_FAILURE = "finalization failed (report-failure)"
 REASON_UNKNOWN_STATE = "unknown run state"
 REASON_INCONSISTENT = "state, outcome and exit status are inconsistent"
@@ -210,16 +201,11 @@ REASON_TIMES = "timestamps missing, invalid or out of order"
 REASON_FUTURE = "timestamp in the future (clock or metadata problem)"
 REASON_RECENT = "finalized within the last 24h"
 REASON_RECENT_CHANGE = "files changed within the last 24h"
-REASON_PUB_UNSAFE = "its RTK publication is not a private regular file"
-REASON_PUB_UNKNOWN = "its RTK publication is not a recognized publication of this run"
-REASON_PUB_UNEXPECTED = "a publication exists for a normal-mode run"
-REASON_PUB_FUTURE = "its RTK publication has a timestamp in the future (clock problem or a new write)"
 REASON_ENV = "referenced by the current environment (possibly an active launch)"
 REASON_OPEN = "open by a running process"
 REASON_BUDGET = "not inspected (time or read budget reached; run the cleanup again)"
 REASON_OVER_LIMIT = "eligible, but over this batch's limit of %d runs (run the cleanup again)" % MAX_BATCH_ENTRIES
 REASON_BUSY = "run record busy (its lock is held by another copilot-s process)"
-REASON_PUB_BUSY = "publication folder busy (its capacity lock is held)"
 
 DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -677,11 +663,11 @@ def move_error_text(exc):
 
 
 # --------------------------------------------------------------------------
-# Inspection: run folder tree, run record, publication
+# Inspection: run folder tree and run record
 # --------------------------------------------------------------------------
 
 class Context(object):
-    """Open descriptors of the fixed source folders plus per-command budgets."""
+    """Open descriptor of the fixed source folder plus per-command budgets."""
 
     def __init__(self, include_recent=False, budget=PREVIEW_TIME_BUDGET_SECONDS):
         self.home = home_dir()
@@ -689,33 +675,16 @@ class Context(object):
         self.deadline = time.monotonic() + budget
         self.read_left = READ_BUDGET_BYTES
         self.env_blob = "\0".join(os.environ.values())
-        self.runs_fd = self.export_fd = self.pub_runs_fd = None
+        self.runs_fd = None
 
     def open_sources(self, check_root=True):
         if check_root:
             check_reports_root(self.home)
         self.runs_fd = open_home_chain(REPORTS_CHAIN)
-        self.open_export(create=False)
 
     def open_runs(self, create):
         if self.runs_fd is None:
             self.runs_fd = open_home_chain(REPORTS_CHAIN, create=create)
-
-    def open_export(self, create):
-        if self.export_fd is None:
-            self.export_fd = open_home_chain(EXPORT_CHAIN, create=create)
-        if self.export_fd is not None and self.pub_runs_fd is None:
-            label = "~/" + "/".join(EXPORT_CHAIN + (PUBLICATION_RUNS_DIR,))
-            try:
-                self.pub_runs_fd = open_dir_at(self.export_fd, PUBLICATION_RUNS_DIR, label)
-            except FileNotFoundError:
-                if not create:
-                    return
-                try:
-                    os.mkdir(PUBLICATION_RUNS_DIR, 0o700, dir_fd=self.export_fd)
-                except FileExistsError:
-                    pass
-                self.pub_runs_fd = open_dir_at(self.export_fd, PUBLICATION_RUNS_DIR, label)
 
     def check_time(self):
         if time.monotonic() > self.deadline:
@@ -729,12 +698,9 @@ class Context(object):
     def run_path(self, run_id, rel=()):
         return os.path.join(self.home, *(REPORTS_CHAIN + (run_id,) + tuple(rel)))
 
-    def pub_path(self, run_id):
-        return os.path.join(self.home, *(EXPORT_CHAIN + (PUBLICATION_RUNS_DIR, run_id + PUBLICATION_SUFFIX)))
-
     def close(self):
-        close_fds(self.pub_runs_fd, self.export_fd, self.runs_fd)
-        self.runs_fd = self.export_fd = self.pub_runs_fd = None
+        close_fds(self.runs_fd)
+        self.runs_fd = None
 
 
 def _read_record(ctx, dir_fd, lst):
@@ -883,11 +849,6 @@ def record_eligibility(data, run_id, now, include_recent):
     if any(t is None for t in times) or times != sorted(times):
         return REASON_TIMES, summary
     summary["finalized_at"] = rec["finalized_at"]
-    if rec["mode"] == "rtk":
-        rtk = rec.get("rtk") if isinstance(rec.get("rtk"), dict) else {}
-        preflight = rtk.get("preflight") if isinstance(rtk.get("preflight"), dict) else {}
-        if preflight.get("smoke_test") != "passed":
-            return REASON_MALFORMED, summary
     finalized = times[3]
     if finalized > now:
         return REASON_FUTURE, summary
@@ -896,63 +857,19 @@ def record_eligibility(data, run_id, now, include_recent):
     return None, summary
 
 
-def read_publication(ctx, pub_dir_fd, run_id):
-    """None when the run has no publication there; else {"fp", "bytes"}.
-    Raises Problem when it is unsafe or not a publication of this RTK run.
-    The fingerprint excludes ctime (a rename changes it)."""
-    name = run_id + PUBLICATION_SUFFIX
-    try:
-        lst = os.stat(name, dir_fd=pub_dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        raise Problem(REASON_PUB_UNSAFE)
-    if (not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1 or lst.st_uid != os.getuid()
-            or lst.st_mode & 0o022 or lst.st_size > PUBLICATION_MAX_BYTES):
-        raise Problem(REASON_PUB_UNSAFE)
-    ctx.charge(lst.st_size)
-    try:
-        fd = os.open(name, FILE_READ_FLAGS, dir_fd=pub_dir_fd)
-    except OSError:
-        raise Problem(REASON_PUB_UNSAFE)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
-            raise Problem(REASON_CHANGING)
-        data = _read_limited(fd, PUBLICATION_MAX_BYTES)
-        if _stat_key(os.fstat(fd)) != _stat_key(st):
-            raise Problem(REASON_CHANGING)
-    except OSError:
-        raise Problem(REASON_PUB_UNSAFE)
-    finally:
-        os.close(fd)
-    if len(data) > PUBLICATION_MAX_BYTES:
-        raise Problem(REASON_PUB_UNSAFE)
-    try:
-        payload = json.loads(data.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, RecursionError):
-        raise Problem(REASON_PUB_UNKNOWN)
-    run = payload.get("run") if isinstance(payload, dict) else None
-    if (not isinstance(run, dict) or payload.get("schema") != PUBLICATION_SCHEMA
-            or not strict_int(payload.get("schema_version"))
-            or payload.get("schema_version") != PUBLICATION_SCHEMA_VERSION
-            or run.get("run_id") != run_id or run.get("mode") != "rtk"
-            or run.get("record_state") not in PUBLICATION_RECORD_STATES):
-        raise Problem(REASON_PUB_UNKNOWN)
-    fp = sha256_json(["pub", st.st_ino, st.st_mode, st.st_uid, st.st_nlink, st.st_size, st.st_mtime_ns,
-                      hashlib.sha256(data).hexdigest()])
-    return {"fp": fp, "bytes": st.st_size, "changed": max(st.st_mtime, st.st_ctime)}
-
-
-def combined_fingerprint(tree_fp, pub_fp, mode):
-    return sha256_json({"v": 1, "tree": tree_fp, "publication": pub_fp, "mode": mode})
+def combined_fingerprint(tree_fp):
+    """The candidate/manifest fingerprint of one run folder. Its layout is
+    fixed by the historical v1 format (the second field is always null and
+    the mode always normal), so fingerprints recorded in existing batches
+    still verify."""
+    return sha256_json({"v": 1, "tree": tree_fp, "publication": None, "mode": "normal"})
 
 
 def inspect_run(ctx, run_id, check_activity=False, exempt=frozenset()):
     """Full eligibility of one canonical run (fresh time each call).
     Returns an info dict; info["reason"] is None only when eligible."""
     info = {"id": run_id, "reason": None, "mode": None, "state": None, "finalized_at": None, "session": None,
-            "bytes": 0, "has_pub": False, "tree_fp": None, "pub_fp": None, "fingerprint": None}
+            "bytes": 0, "tree_fp": None, "fingerprint": None}
     try:
         ctx.check_time()
         tree = scan_run_tree(ctx, ctx.runs_fd, run_id)
@@ -967,23 +884,12 @@ def inspect_run(ctx, run_id, check_activity=False, exempt=frozenset()):
                 raise Problem(REASON_FUTURE)
             if not ctx.include_recent and newest > now - MIN_AGE_SECONDS:
                 raise Problem(REASON_RECENT_CHANGE)
-        pub = read_publication(ctx, ctx.pub_runs_fd, run_id) if ctx.pub_runs_fd is not None else None
-        if pub is not None and info["mode"] != "rtk":
-            raise Problem(REASON_PUB_UNEXPECTED)
-        if pub is not None and pub["changed"] > now:
-            # Whatever the recent-runs policy: a future-dated publication is
-            # an ambiguous (possibly new) write, never quarantined.
-            raise Problem(REASON_PUB_FUTURE)
         if run_id in ctx.env_blob:
             raise Problem(REASON_ENV)
         info["tree_fp"] = tree["tree_fp"]
-        info["pub_fp"] = pub["fp"] if pub else None
-        info["has_pub"] = pub is not None
-        info["bytes"] = tree["bytes"] + (pub["bytes"] if pub else 0)
+        info["bytes"] = tree["bytes"]
         if check_activity:
             paths = [ctx.run_path(run_id, rel) for rel in tree["rels"]]
-            if pub is not None:
-                paths.append(ctx.pub_path(run_id))
             state = open_state(paths, exempt, ctx.deadline)
             if state == "open":
                 raise Problem(REASON_OPEN)
@@ -992,7 +898,7 @@ def inspect_run(ctx, run_id, check_activity=False, exempt=frozenset()):
     except Problem as exc:
         info["reason"] = exc.reason
         return info
-    info["fingerprint"] = combined_fingerprint(info["tree_fp"], info["pub_fp"], info["mode"])
+    info["fingerprint"] = combined_fingerprint(info["tree_fp"])
     return info
 
 
@@ -1014,13 +920,12 @@ def list_run_names(runs_fd):
 
 def check_same_filesystem(ctx, quarantine_dev):
     devs = {quarantine_dev}
-    for fd in (ctx.runs_fd, ctx.pub_runs_fd):
-        if fd is not None:
-            devs.add(os.fstat(fd).st_dev)
+    if ctx.runs_fd is not None:
+        devs.add(os.fstat(ctx.runs_fd).st_dev)
     if len(devs) != 1:
-        raise CleanupError("the run reports, publications and ~/.copilot/copilot-s-report-quarantine are not all on "
-                           "the same filesystem; this cleanup only moves with a same-filesystem rename and never "
-                           "copies — nothing was changed")
+        raise CleanupError("the run reports and ~/.copilot/copilot-s-report-quarantine are not on the same "
+                           "filesystem; this cleanup only moves with a same-filesystem rename and never copies "
+                           "— nothing was changed")
 
 
 def quarantine_dev_for_preview(home):
@@ -1088,7 +993,7 @@ def _valid_entry(entry):
             and entry.get("state") in ENTRY_STATES
             and _optional(entry.get("fingerprint"), lambda v: isinstance(v, str) and FINGERPRINT_RE.match(v))
             and _optional(entry.get("tree_fp"), lambda v: isinstance(v, str) and FINGERPRINT_RE.match(v))
-            and _optional(entry.get("pub_fp"), lambda v: isinstance(v, str) and FINGERPRINT_RE.match(v))
+            and all(entry.get(key) is None for key in LEGACY_NULL_ENTRY_KEYS)
             and _optional(entry.get("mode"), lambda v: v in MODES)
             and _optional(entry.get("bytes"), lambda v: strict_int(v) and v >= 0)
             and _optional(entry.get("finalized_at"), lambda v: epoch_of_iso(v) is not None)
@@ -1122,17 +1027,50 @@ def read_manifest(batch_fd, batch):
             or len(manifest["entries"]) > MAX_BATCH_ENTRIES
             or not all(_valid_entry(entry) for entry in manifest["entries"])
             or len({entry["id"] for entry in manifest["entries"]}) != len(manifest["entries"])):
-        raise CleanupError("the manifest of batch %s is not a valid report-cleanup manifest" % batch)
+        raise CleanupError("the manifest of batch %s is not a valid, supported report-cleanup manifest (for example "
+                           "it records a run of an unsupported mode); the whole batch is left untouched" % batch)
     return manifest
 
 
 class Batch(object):
-    def __init__(self, root_fd, batch_fd, runs_fd, pubs_fd, manifest, name):
-        self.root_fd, self.batch_fd, self.runs_fd, self.pubs_fd = root_fd, batch_fd, runs_fd, pubs_fd
+    def __init__(self, root_fd, batch_fd, runs_fd, manifest, name, legacy_problem=None, has_legacy_dir=False):
+        self.root_fd, self.batch_fd, self.runs_fd = root_fd, batch_fd, runs_fd
         self.manifest, self.name = manifest, name
+        # None, or why the historical extra folder makes this batch
+        # unsupported (it is then never restored or purged).
+        self.legacy_problem = legacy_problem
+        self.has_legacy_dir = has_legacy_dir
 
     def close(self):
-        close_fds(self.pubs_fd, self.runs_fd, self.batch_fd, self.root_fd)
+        close_fds(self.runs_fd, self.batch_fd, self.root_fd)
+
+
+def legacy_dir_state(batch_fd):
+    """(present, problem) of the historical extra batch folder: problem is
+    None when it is absent or an empty, private, plain folder owned by you."""
+    try:
+        st = os.stat(LEGACY_BATCH_DIR, dir_fd=batch_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, "its %s/ entry cannot be inspected" % LEGACY_BATCH_DIR
+    if not stat.S_ISDIR(st.st_mode) or not _private_dir_ok(st):
+        return True, "its %s/ entry is not a private plain folder" % LEGACY_BATCH_DIR
+    try:
+        fd = os.open(LEGACY_BATCH_DIR, DIR_FLAGS | NOFOLLOW, dir_fd=batch_fd)
+    except OSError:
+        return True, "its %s/ folder cannot be opened" % LEGACY_BATCH_DIR
+    try:
+        if (os.fstat(fd).st_dev, os.fstat(fd).st_ino) != (st.st_dev, st.st_ino):
+            return True, "its %s/ folder changed while being inspected" % LEGACY_BATCH_DIR
+        if os.listdir(fd):
+            return True, ("its %s/ folder is not empty (data of an unsupported format); the whole batch is left "
+                          "untouched" % LEGACY_BATCH_DIR)
+    except OSError:
+        return True, "its %s/ folder cannot be listed" % LEGACY_BATCH_DIR
+    finally:
+        os.close(fd)
+    return True, None
 
 
 def require_private_quarantine(fd, label):
@@ -1147,7 +1085,7 @@ def open_batch(batch):
     root_fd = open_home_chain(QUARANTINE_CHAIN)
     if root_fd is None:
         raise CleanupError("no report quarantine at ~/%s" % "/".join(QUARANTINE_CHAIN))
-    batch_fd = runs_fd = pubs_fd = None
+    batch_fd = runs_fd = None
     try:
         require_private_quarantine(root_fd, "~/" + "/".join(QUARANTINE_CHAIN))
         label = "~/%s/%s" % ("/".join(QUARANTINE_CHAIN), batch)
@@ -1161,13 +1099,10 @@ def open_batch(batch):
             runs_fd = open_dir_at(batch_fd, BATCH_RUNS_DIR, label + "/" + BATCH_RUNS_DIR)
         except FileNotFoundError:
             runs_fd = None
-        try:
-            pubs_fd = open_dir_at(batch_fd, BATCH_PUBLICATIONS_DIR, label + "/" + BATCH_PUBLICATIONS_DIR)
-        except FileNotFoundError:
-            pubs_fd = None
-        return Batch(root_fd, batch_fd, runs_fd, pubs_fd, manifest, batch)
+        has_legacy, legacy_problem = legacy_dir_state(batch_fd)
+        return Batch(root_fd, batch_fd, runs_fd, manifest, batch, legacy_problem, has_legacy)
     except BaseException:
-        close_fds(pubs_fd, runs_fd, batch_fd, root_fd)
+        close_fds(runs_fd, batch_fd, root_fd)
         raise
 
 
@@ -1211,20 +1146,17 @@ def purge_journal_block(root_fd, batch):
 SCOPE_LINES = (
     "  Scope: every copilot-s run report in ~/.copilot/session-reports/runs — ALL workspaces and",
     "  directories (run records do not store the working directory, so there is no",
-    "  current-directory filter) — each with its private raw/ data (Copilot usage file; for RTK",
-    "  launches RTK's own history DB, tee/recall stores) and, for RTK launches, its matching",
-    "  publication ~/.copilot/copilot-s-rtk-export/v1/runs/<run-id>.json.",
-    "  Never touched: the global RTK database/config, Copilot's session-state, logs and OTEL",
-    "  files, publications without a run report, a custom COPILOT_SESSION_REPORTS_DIR.",
+    "  current-directory filter) — each with its private raw/ data (Copilot usage file).",
+    "  Never touched: Copilot's session-state, logs and OTEL files, any other folder below",
+    "  ~/.copilot, run records of an unsupported mode, a custom COPILOT_SESSION_REPORTS_DIR.",
 )
 
 
 def describe(info):
     session = (info.get("session") or "")[:8]
-    return "%s  %-6s  %-13s  finalized %s  session %s  %s%s" % (
+    return "%s  %-6s  %-13s  finalized %s  session %s  %s" % (
         info["id"], info.get("mode") or "?", info.get("state") or "?", info.get("finalized_at") or "?",
-        (session + "…") if session else "unknown", human_bytes(info.get("bytes") or 0),
-        "  +publication" if info.get("has_pub") else "")
+        (session + "…") if session else "unknown", human_bytes(info.get("bytes") or 0))
 
 
 def cmd_preview(args):
@@ -1357,35 +1289,23 @@ def _set(entry, state, reason=None):
     entry["reason"] = reason[:REASON_MAX_CHARS] if isinstance(reason, str) else None
 
 
-def _rollback(ctx, batch, run_id, run_moved, pub_moved):
-    """Move what was moved back (run folder first, so a publication never
-    returns without its run). Returns a list of problems (empty = done)."""
+def _rollback(ctx, batch, run_id):
+    """Move the run folder back. Returns a list of problems (empty = done)."""
     problems = []
-    name = run_id + PUBLICATION_SUFFIX
-    if run_moved:
-        try:
-            rename_noreplace_at(batch.runs_fd, run_id, ctx.runs_fd, run_id)
-            run_moved = False
-        except OSError as exc:
-            problems.append("run folder could not be moved back (%s)" % move_error_text(exc))
-    if pub_moved and not run_moved:
-        try:
-            rename_noreplace_at(batch.pubs_fd, name, ctx.pub_runs_fd, name)
-        except OSError as exc:
-            problems.append("publication could not be moved back (%s)" % move_error_text(exc))
-    elif pub_moved:
-        problems.append("publication kept in quarantine with its run")
-    for fd in (ctx.runs_fd, ctx.pub_runs_fd, batch.runs_fd, batch.pubs_fd):
+    try:
+        rename_noreplace_at(batch.runs_fd, run_id, ctx.runs_fd, run_id)
+    except OSError as exc:
+        problems.append("run folder could not be moved back (%s)" % move_error_text(exc))
+    for fd in (ctx.runs_fd, batch.runs_fd):
         fsync_fd(fd)
     return problems
 
 
 def quarantine_one(ctx, batch, entry):
-    """Re-validate and move one previewed run. Lock order: (transaction,
-    reconcile held by the caller) -> run lock -> capacity lock. Manifest
-    transitions, each saved durably:
+    """Re-validate and move one previewed run. Lock order: (transaction held
+    by the caller) -> run lock. Manifest transitions, each saved durably:
       requested -> skipped
-      requested -> pending (fingerprints recorded) [-> pub_moved] -> moved
+      requested -> pending (fingerprints recorded) -> moved
                 -> skipped (moved back) | failed (left for `restore`)
     Raises ManifestError (after rolling back) when the manifest cannot be
     saved; the caller stops."""
@@ -1401,58 +1321,24 @@ def quarantine_one(ctx, batch, entry):
         _set(entry, "skipped", REASON_BUSY)
         save_manifest(batch.batch_fd, manifest)
         return
-    cap_fd = None
     try:
+        # Final re-validation under every lock (no producer can change the
+        # run from here on).
         info = inspect_run(ctx, run_id, check_activity=True, exempt=frozenset([own_lock_fact(lock_fd)]))
         if info["reason"] or info["fingerprint"] != entry["fingerprint"]:
             _set(entry, "skipped", info["reason"] or REASON_CHANGED)
             save_manifest(batch.batch_fd, manifest)
             return
-        if ctx.export_fd is not None:
-            try:
-                cap_fd = acquire_lock(ctx.export_fd, CAPACITY_LOCK_NAME, CAPACITY_LOCK_WAIT_SECONDS)
-            except Problem as exc:
-                _set(entry, "skipped", exc.reason)
-                save_manifest(batch.batch_fd, manifest)
-                return
-            if cap_fd is None:
-                _set(entry, "skipped", REASON_PUB_BUSY)
-                save_manifest(batch.batch_fd, manifest)
-                return
-        # Final re-validation under every lock (no producer can change the
-        # run or its publication from here on).
-        info = inspect_run(ctx, run_id)
-        if info["reason"] or info["fingerprint"] != entry["fingerprint"]:
-            _set(entry, "skipped", info["reason"] or REASON_CHANGED)
-            save_manifest(batch.batch_fd, manifest)
-            return
-        entry.update({"mode": info["mode"], "tree_fp": info["tree_fp"], "pub_fp": info["pub_fp"],
-                      "bytes": info["bytes"], "finalized_at": info["finalized_at"]})
+        entry.update({"mode": info["mode"], "tree_fp": info["tree_fp"], "bytes": info["bytes"],
+                      "finalized_at": info["finalized_at"]})
         _set(entry, "pending")
         save_manifest(batch.batch_fd, manifest)
-        run_moved = pub_moved = False
-        name = run_id + PUBLICATION_SUFFIX
+        run_moved = False
         try:
-            if info["has_pub"]:
-                try:
-                    rename_noreplace_at(ctx.pub_runs_fd, name, batch.pubs_fd, name)
-                except OSError as exc:
-                    _set(entry, "skipped", "publication not moved: %s" % move_error_text(exc))
-                    save_manifest(batch.batch_fd, manifest)
-                    return
-                pub_moved = True
-                fsync_fd(ctx.pub_runs_fd)
-                fsync_fd(batch.pubs_fd)
-                _set(entry, "pub_moved")
-                save_manifest(batch.batch_fd, manifest)
             try:
                 rename_noreplace_at(ctx.runs_fd, run_id, batch.runs_fd, run_id)
             except OSError as exc:
-                problems = _rollback(ctx, batch, run_id, False, pub_moved)
-                pub_moved = False
-                _set(entry, "failed" if problems else "skipped",
-                     "run folder not moved: %s%s" % (move_error_text(exc),
-                                                     ("; " + "; ".join(problems)) if problems else ""))
+                _set(entry, "skipped", "run folder not moved: %s" % move_error_text(exc))
                 save_manifest(batch.batch_fd, manifest)
                 return
             run_moved = True
@@ -1461,27 +1347,26 @@ def quarantine_one(ctx, batch, entry):
             # Verify what arrived is exactly what was validated.
             try:
                 moved_tree = scan_run_tree(ctx, batch.runs_fd, run_id)["tree_fp"]
-                moved_pub = read_publication(ctx, batch.pubs_fd, run_id) if pub_moved else None
             except Problem:
-                moved_tree, moved_pub = None, None
-            if moved_tree != entry["tree_fp"] or (pub_moved and (moved_pub or {}).get("fp") != entry["pub_fp"]):
-                problems = _rollback(ctx, batch, run_id, run_moved, pub_moved)
+                moved_tree = None
+            if moved_tree != entry["tree_fp"]:
+                problems = _rollback(ctx, batch, run_id)
                 if problems:
-                    _set(entry, "failed", "changed while moving and not fully moved back (%s); left for "
+                    _set(entry, "failed", "changed while moving and not moved back (%s); left for "
                                           "`restore` / manual review" % "; ".join(problems))
                 else:
                     _set(entry, "skipped", "changed while moving; moved back")
-                run_moved = pub_moved = False
+                run_moved = False
                 save_manifest(batch.batch_fd, manifest)
                 return
             _set(entry, "moved")
             save_manifest(batch.batch_fd, manifest)
         except ManifestError:
-            if run_moved or pub_moved:
-                _rollback(ctx, batch, run_id, run_moved, pub_moved)
+            if run_moved:
+                _rollback(ctx, batch, run_id)
             raise
     finally:
-        close_fds(cap_fd, lock_fd)
+        close_fds(lock_fd)
 
 
 def cmd_apply(args):
@@ -1491,25 +1376,21 @@ def cmd_apply(args):
         return 0
     _no_replace_rename_func()  # fail before creating anything if unsupported
     ctx = Context(args.include_recent, APPLY_TIME_BUDGET_SECONDS)
-    root_fd = txn_fd = reconcile_fd = None
+    root_fd = txn_fd = None
     batch = None
     entries = [{"id": run_id, "fingerprint": fp, "state": "requested", "reason": None, "mode": None,
-                "tree_fp": None, "pub_fp": None, "bytes": None, "finalized_at": None} for run_id, fp in requested]
+                "tree_fp": None, "bytes": None, "finalized_at": None} for run_id, fp in requested]
     aborted = None
     try:
         ctx.open_sources()
         if ctx.runs_fd is None:
             raise CleanupError("no run reports at ~/%s; nothing was changed" % "/".join(REPORTS_CHAIN))
         # Read-only pre-pass (no locks yet): which previewed runs are still
-        # unchanged, and whether any is an RTK run (needs the publication
-        # folder's locks even when that folder does not exist yet).
-        need_export = False
+        # unchanged.
         for entry in entries:
             info = inspect_run(ctx, entry["id"])
             if info["reason"] or info["fingerprint"] != entry["fingerprint"]:
                 _set(entry, "skipped", info["reason"] or REASON_CHANGED)
-            elif info["mode"] == "rtk":
-                need_export = True
         if not any(entry["state"] == "requested" for entry in entries):
             print("")
             print("Nothing was moved and no quarantine batch was created: no previewed run is still eligible.")
@@ -1520,22 +1401,15 @@ def cmd_apply(args):
         require_private_quarantine(root_fd, "~/" + "/".join(QUARANTINE_CHAIN))
         txn_fd = acquire_global_lock(root_fd, TRANSACTION_LOCK_NAME, TRANSACTION_LOCK_WAIT_SECONDS,
                                      "the report quarantine")
-        if need_export:
-            ctx.open_export(create=True)
         check_same_filesystem(ctx, os.fstat(root_fd).st_dev)
-        if ctx.export_fd is not None:
-            reconcile_fd = acquire_global_lock(ctx.export_fd, RECONCILE_LOCK_NAME, RECONCILE_LOCK_WAIT_SECONDS,
-                                               "RTK publication reconciliation")
         name = new_batch_name()
         label = "~/%s/%s" % ("/".join(QUARANTINE_CHAIN), name)
         try:
             os.mkdir(name, 0o700, dir_fd=root_fd)
             batch_fd = open_dir_at(root_fd, name, label)
-            batch = Batch(None, batch_fd, None, None, None, name)
+            batch = Batch(None, batch_fd, None, None, name)
             os.mkdir(BATCH_RUNS_DIR, 0o700, dir_fd=batch_fd)
             batch.runs_fd = open_dir_at(batch_fd, BATCH_RUNS_DIR, label + "/" + BATCH_RUNS_DIR)
-            os.mkdir(BATCH_PUBLICATIONS_DIR, 0o700, dir_fd=batch_fd)
-            batch.pubs_fd = open_dir_at(batch_fd, BATCH_PUBLICATIONS_DIR, label + "/" + BATCH_PUBLICATIONS_DIR)
         except OSError as exc:
             raise CleanupError("cannot create quarantine batch %s: %s (nothing was moved)" % (label, exc.strerror))
         batch.manifest = {"kind": MANIFEST_KIND, "version": MANIFEST_VERSION, "batch": name,
@@ -1563,7 +1437,7 @@ def cmd_apply(args):
     finally:
         if batch is not None:
             batch.close()
-        close_fds(reconcile_fd, txn_fd, root_fd)
+        close_fds(txn_fd, root_fd)
         ctx.close()
 
     counts = Counter(entry["state"] for entry in entries)
@@ -1583,7 +1457,7 @@ def cmd_apply(args):
         print("  Disk space: NOT freed — %s stay on disk in the quarantine batch." % human_bytes(moved_bytes))
     if aborted:
         print("  Error: %s" % aborted)
-        print("  The manifest records pending moves; `restore` reconciles them.")
+        print("  The manifest records pending moves; `restore` resolves them.")
     if counts["moved"] or counts["failed"] or aborted:
         print("  Restore with: copilot-report-cleanup.py restore --batch %s --yes" % batch.name)
     return 1 if (counts["failed"] or aborted) else 0
@@ -1625,10 +1499,12 @@ def cmd_list(args):
             print("  %s  (unreadable: %s)%s" % (name, exc, purge_note))
             continue
         batch.close()
+        if batch.legacy_problem:
+            print("  %s  (unsupported, left untouched: %s)%s" % (name, batch.legacy_problem, purge_note))
+            continue
         entries = batch.manifest["entries"]
         states = Counter(entry["state"] for entry in entries)
-        size = sum(entry.get("bytes") or 0 for entry in entries if entry["state"] in ("moved", "pub_moved",
-                                                                                          "pending", "failed"))
+        size = sum(entry.get("bytes") or 0 for entry in entries if entry["state"] in ("moved", "pending", "failed"))
         summary = ", ".join("%s %d" % (state, count) for state, count in sorted(states.items()))
         print("  %s  created %s  %s  (%s)%s%s" % (name, batch.manifest["created_at"], summary, human_bytes(size),
                                                  "  [recent included]" if batch.manifest["include_recent"] else "",
@@ -1647,137 +1523,77 @@ def cmd_list(args):
 # --------------------------------------------------------------------------
 
 def plan_restore_entry(ctx, batch, entry):
-    """(action, detail): action None (nothing in quarantine), "refuse",
-    "restore" (run folder, then its publication if quarantined) or
-    "restore-publication" (an interrupted apply left the run in place).
-    Locations come only from the batch layout and the canonical paths of
-    the validated run id; nothing is merged or overwritten."""
+    """(action, detail): action None (nothing in quarantine), "refuse" or
+    "restore". Locations come only from the batch layout and the canonical
+    path of the validated run id; nothing is merged or overwritten."""
     run_id = entry["id"]
-    name = run_id + PUBLICATION_SUFFIX
     run_q = batch.runs_fd is not None and lexists_at(batch.runs_fd, run_id)
-    pub_q = batch.pubs_fd is not None and lexists_at(batch.pubs_fd, name)
-    if not run_q and not pub_q:
+    if not run_q:
         return None, None
-    if (run_q and not entry.get("tree_fp")) or (pub_q and not entry.get("pub_fp")):
+    if not entry.get("tree_fp"):
         return "refuse", "no fingerprint recorded for the quarantined data; review it manually"
-    run_c = ctx.runs_fd is not None and lexists_at(ctx.runs_fd, run_id)
-    pub_c = ctx.pub_runs_fd is not None and lexists_at(ctx.pub_runs_fd, name)
-    if run_q:
-        if run_c:
-            return "refuse", "a run report with this id already exists at the original place"
-        try:
-            tree = scan_run_tree(ctx, batch.runs_fd, run_id)
-        except Problem as exc:
-            return "refuse", "the quarantined run folder is not safe to restore (%s)" % exc.reason
-        if tree["tree_fp"] != entry["tree_fp"]:
-            return "refuse", "the quarantined run folder changed; restore it manually if intended"
-    elif not run_c:
-        return "refuse", "the run folder is neither in quarantine nor at its original place"
-    if pub_q:
-        if pub_c:
-            return "refuse", "a publication with this id already exists at the original place"
-        try:
-            pub = read_publication(ctx, batch.pubs_fd, run_id)
-        except Problem as exc:
-            return "refuse", "the quarantined publication is not safe to restore (%s)" % exc.reason
-        if pub is None or pub["fp"] != entry["pub_fp"]:
-            return "refuse", "the quarantined publication changed; restore it manually if intended"
-    if run_q:
-        return "restore", "run report%s" % (" + publication" if pub_q else "")
-    return "restore-publication", "publication only (its run report was never moved)"
-
-
-def count_publications(pub_runs_fd):
-    count = 0
-    with os.scandir(pub_runs_fd) as it:
-        for scanned, entry in enumerate(it):
-            if scanned >= MAX_PUBLICATION_COUNT_SCAN:
-                return PUBLICATION_MAX_FILES  # unknown: treat as full (fail closed)
-            name = entry.name
-            if name.endswith(PUBLICATION_SUFFIX) and RUN_ID_RE.match(name[:-len(PUBLICATION_SUFFIX)]):
-                count += 1
-    return count
+    if ctx.runs_fd is not None and lexists_at(ctx.runs_fd, run_id):
+        return "refuse", "a run report with this id already exists at the original place"
+    try:
+        tree = scan_run_tree(ctx, batch.runs_fd, run_id)
+    except Problem as exc:
+        return "refuse", "the quarantined run folder is not safe to restore (%s)" % exc.reason
+    if tree["tree_fp"] != entry["tree_fp"]:
+        return "refuse", "the quarantined run folder changed; restore it manually if intended"
+    return "restore", "run report"
 
 
 def restore_one(ctx, batch, entry):
-    """Restore one planned entry under: (transaction, reconcile held by the
-    caller) -> run lock -> capacity lock. Returns (ok, message)."""
+    """Restore one planned entry under: (transaction held by the caller) ->
+    run lock. Returns (ok, message)."""
     run_id = entry["id"]
     manifest = batch.manifest
-    name = run_id + PUBLICATION_SUFFIX
-    lock_parent = batch.runs_fd if (batch.runs_fd is not None and lexists_at(batch.runs_fd, run_id)) \
-        else ctx.runs_fd
-    if lock_parent is None:
-        return False, "the run folder is neither in quarantine nor at its original place"
+    if batch.runs_fd is None or not lexists_at(batch.runs_fd, run_id):
+        return False, "nothing left in quarantine"
     try:
-        lock_fd = acquire_run_lock(lock_parent, run_id)
+        lock_fd = acquire_run_lock(batch.runs_fd, run_id)
     except Problem as exc:
         return False, exc.reason
     if lock_fd is None:
         return False, REASON_BUSY
-    cap_fd = None
     try:
-        if ctx.export_fd is not None:
-            try:
-                cap_fd = acquire_lock(ctx.export_fd, CAPACITY_LOCK_NAME, CAPACITY_LOCK_WAIT_SECONDS)
-            except Problem as exc:
-                return False, exc.reason
-            if cap_fd is None:
-                return False, REASON_PUB_BUSY
         action, detail = plan_restore_entry(ctx, batch, entry)
         if action is None:
             return False, "nothing left in quarantine"
         if action == "refuse":
             return False, detail
-        pub_q = batch.pubs_fd is not None and lexists_at(batch.pubs_fd, name)
-        if action == "restore":
-            previous = entry["state"]
-            _set(entry, "restoring")
+        previous = entry["state"]
+        _set(entry, "restoring")
+        save_manifest(batch.batch_fd, manifest)
+        try:
+            rename_noreplace_at(batch.runs_fd, run_id, ctx.runs_fd, run_id)
+        except OSError as exc:
+            _set(entry, previous, entry.get("reason"))
             save_manifest(batch.batch_fd, manifest)
-            try:
-                rename_noreplace_at(batch.runs_fd, run_id, ctx.runs_fd, run_id)
-            except OSError as exc:
-                _set(entry, previous, entry.get("reason"))
-                save_manifest(batch.batch_fd, manifest)
-                return False, "not restored: %s" % move_error_text(exc)
-            fsync_fd(batch.runs_fd)
-            fsync_fd(ctx.runs_fd)
-            _set(entry, "run_restored")
-            save_manifest(batch.batch_fd, manifest)
-        if pub_q:
-            if ctx.pub_runs_fd is None:
-                return action == "restore", "run report restored; publication left in quarantine (no folder)"
-            if count_publications(ctx.pub_runs_fd) >= PUBLICATION_MAX_FILES:
-                _set(entry, entry["state"], "publication left in quarantine (publication folder full)")
-                save_manifest(batch.batch_fd, manifest)
-                return action == "restore", "publication left in quarantine (publication folder full; retry later)"
-            try:
-                rename_noreplace_at(batch.pubs_fd, name, ctx.pub_runs_fd, name)
-            except OSError as exc:
-                _set(entry, entry["state"], "publication not restored: %s" % move_error_text(exc))
-                save_manifest(batch.batch_fd, manifest)
-                return action == "restore", "publication not restored: %s" % move_error_text(exc)
-            fsync_fd(batch.pubs_fd)
-            fsync_fd(ctx.pub_runs_fd)
+            return False, "not restored: %s" % move_error_text(exc)
+        fsync_fd(batch.runs_fd)
+        fsync_fd(ctx.runs_fd)
+        _set(entry, "run_restored")
+        save_manifest(batch.batch_fd, manifest)
         _set(entry, "restored")
         save_manifest(batch.batch_fd, manifest)
         return True, detail
     finally:
-        close_fds(cap_fd, lock_fd)
+        close_fds(lock_fd)
 
 
 def cmd_restore(args):
     ctx = Context(False, APPLY_TIME_BUDGET_SECONDS)
     batch = None
-    root_fd = txn_fd = reconcile_fd = None
+    root_fd = txn_fd = None
     try:
         # Restoring always targets the default canonical locations the
         # batch came from; a custom reports root does not redirect it.
         ctx.open_sources(check_root=False)
         batch = open_batch(args.batch)
-        blocked = purge_journal_block(batch.root_fd, batch.name)
+        blocked = purge_journal_block(batch.root_fd, batch.name) or batch.legacy_problem
         if blocked:
-            raise CleanupError("batch %s: %s" % (batch.name, blocked))
+            raise CleanupError("batch %s: %s (nothing was restored)" % (batch.name, blocked))
         plans = [(entry,) + plan_restore_entry(ctx, batch, entry) for entry in batch.manifest["entries"]]
         todo = [(entry, action, detail) for entry, action, detail in plans if action not in (None, "refuse")]
         refused = [(entry, detail) for entry, action, detail in plans if action == "refuse"]
@@ -1801,18 +1617,12 @@ def cmd_restore(args):
                                      "the report quarantine")
         # A purge holds the same transaction lock for its whole destructive
         # phase; re-check its journal now that no purge can be running.
-        blocked = purge_journal_block(root_fd, batch.name)
+        _has_legacy, legacy_problem = legacy_dir_state(batch.batch_fd)
+        blocked = purge_journal_block(root_fd, batch.name) or legacy_problem
         if blocked:
             raise CleanupError("batch %s: %s (nothing was restored)" % (batch.name, blocked))
-        ctx.open_runs(create=any(action == "restore" for _, action, _ in todo))
-        needs_pub = batch.pubs_fd is not None and any(
-            lexists_at(batch.pubs_fd, entry["id"] + PUBLICATION_SUFFIX) for entry, _, _ in todo)
-        if needs_pub:
-            ctx.open_export(create=True)
+        ctx.open_runs(create=True)
         check_same_filesystem(ctx, os.fstat(batch.batch_fd).st_dev)
-        if ctx.export_fd is not None:
-            reconcile_fd = acquire_global_lock(ctx.export_fd, RECONCILE_LOCK_NAME, RECONCILE_LOCK_WAIT_SECONDS,
-                                               "RTK publication reconciliation")
         restored, failures = 0, []
         for entry, _action, _detail in todo:
             try:
@@ -1829,7 +1639,7 @@ def cmd_restore(args):
             print("  %s: %s" % (run_id, why))
         return 1 if (failures or refused) else 0
     finally:
-        close_fds(reconcile_fd, txn_fd)
+        close_fds(txn_fd)
         if batch is not None:
             batch.close()
         ctx.close()
@@ -1864,12 +1674,11 @@ def load_purge_engine():
 
 class ReportPurgeAdapter(object):
     """Report-quarantine side of copilot_quarantine_purge.py: strict
-    purge-only manifest validation on top of read_manifest, run/publication
-    pairing, the recorded tree/publication fingerprints (scan_run_tree and
-    read_publication, the semantics `restore` uses), exact batch layout, and
+    purge-only manifest validation on top of read_manifest, the recorded
+    tree fingerprints (scan_run_tree, the semantics `restore` uses), exact
+    batch layout (plus the empty historical extra folder, if present), and
     the quarantine transaction lock. Paths come only from validated run ids.
-    Never opens or creates anything at the canonical report/publication
-    locations."""
+    Never opens or creates anything at the canonical report location."""
 
     kind = "reports"
     title = "quarantined run reports"
@@ -1914,12 +1723,10 @@ class ReportPurgeAdapter(object):
             if set(entry) - PURGE_ENTRY_KEYS:
                 raise refused("a manifest entry has unknown fields")
             if state == "moved":
-                tree_fp, pub_fp, mode = entry.get("tree_fp"), entry.get("pub_fp"), entry.get("mode")
+                tree_fp, mode = entry.get("tree_fp"), entry.get("mode")
                 if not tree_fp or mode not in MODES or not entry.get("fingerprint"):
                     raise refused("entry %s has no recorded fingerprints" % run_id)
-                if mode != "rtk" and pub_fp is not None:
-                    raise refused("entry %s records a publication for a normal-mode run" % run_id)
-                if entry["fingerprint"] != combined_fingerprint(tree_fp, pub_fp, mode):
+                if entry["fingerprint"] != combined_fingerprint(tree_fp):
                     raise refused("entry %s: its recorded fingerprints are inconsistent" % run_id)
                 moved.append(entry)
             elif state == "skipped":
@@ -1937,6 +1744,8 @@ class ReportPurgeAdapter(object):
         except self.engine.Refused as exc:
             return False, str(exc)
         try:
+            if opened.legacy_problem:
+                return False, opened.legacy_problem
             moved, skipped = self._settled(opened.manifest)
         except self.engine.Refused as exc:
             return False, str(exc)
@@ -1950,53 +1759,40 @@ class ReportPurgeAdapter(object):
         opened = self._open(batch)
         try:
             manifest = opened.manifest
+            if opened.legacy_problem:
+                raise refused(opened.legacy_problem)
             moved, skipped = self._settled(manifest)
-            if opened.runs_fd is None or opened.pubs_fd is None:
-                raise refused("the batch has no %s/ or %s/ folder" % (BATCH_RUNS_DIR, BATCH_PUBLICATIONS_DIR))
+            if opened.runs_fd is None:
+                raise refused("the batch has no %s/ folder" % BATCH_RUNS_DIR)
             remaining = deadline - time.monotonic()
             if remaining <= 1:
                 raise refused("not fully inspected (time budget reached; try again)")
             ctx = Context(False, remaining)
-            expected = {(MANIFEST_FILE,): "f", (BATCH_RUNS_DIR,): "d", (BATCH_PUBLICATIONS_DIR,): "d"}
+            expected = {(MANIFEST_FILE,): "f", (BATCH_RUNS_DIR,): "d"}
+            if opened.has_legacy_dir:
+                # Historical layout: the empty extra folder goes with the batch.
+                expected[(LEGACY_BATCH_DIR,)] = "d"
             items = []
             for entry in moved:
                 run_id = entry["id"]
-                pub_name = run_id + PUBLICATION_SUFFIX
                 try:
                     tree = scan_run_tree(ctx, opened.runs_fd, run_id)
                 except Problem as exc:
                     raise refused("quarantined run %s cannot be verified (%s)" % (run_id, exc.reason))
                 if tree["tree_fp"] != entry["tree_fp"]:
                     raise refused("quarantined run %s changed since it was quarantined" % run_id)
-                rels = [(BATCH_RUNS_DIR, run_id)]
                 expected[(BATCH_RUNS_DIR, run_id)] = "d"
-                if entry.get("pub_fp"):
-                    try:
-                        pub = read_publication(ctx, opened.pubs_fd, run_id)
-                    except Problem as exc:
-                        raise refused("the quarantined publication of run %s cannot be verified (%s)"
-                                      % (run_id, exc.reason))
-                    if pub is None:
-                        raise refused("the quarantined publication of run %s is missing" % run_id)
-                    if pub["fp"] != entry["pub_fp"]:
-                        raise refused("the quarantined publication of run %s changed since it was quarantined"
-                                      % run_id)
-                    expected[(BATCH_PUBLICATIONS_DIR, pub_name)] = "f"
-                    rels.append((BATCH_PUBLICATIONS_DIR, pub_name))
-                elif lexists_at(opened.pubs_fd, pub_name):
-                    raise refused("an unrecorded publication of run %s is in the batch" % run_id)
-                items.append((rels, "run %s  %s  finalized %s%s" % (
-                    run_id, entry["mode"], entry.get("finalized_at") or "?",
-                    "  +publication" if entry.get("pub_fp") else "")))
+                items.append(([(BATCH_RUNS_DIR, run_id)], "run %s  %s  finalized %s" % (
+                    run_id, entry["mode"], entry.get("finalized_at") or "?")))
             for run_id in skipped:
-                if lexists_at(opened.runs_fd, run_id) or lexists_at(opened.pubs_fd, run_id + PUBLICATION_SUFFIX):
+                if lexists_at(opened.runs_fd, run_id):
                     raise refused("skipped run %s has data in the batch" % run_id)
             bst = os.fstat(opened.batch_fd)
         finally:
             opened.close()
         semantic = {
             "manifest_sha256": sha256_json(manifest),
-            "moved": [[entry["id"], entry["fingerprint"], entry["tree_fp"], entry.get("pub_fp")] for entry in moved],
+            "moved": [[entry["id"], entry["fingerprint"], entry["tree_fp"]] for entry in moved],
             "skipped": sorted(skipped),
         }
         return self.engine.Verification((bst.st_dev, bst.st_ino), expected, (MANIFEST_FILE,), items, semantic,
@@ -2030,10 +1826,10 @@ def cmd_purge(args):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="copilot-report-cleanup.py",
-        description=("Recoverable quarantine of finalized copilot-s run reports, their private raw data and "
-                     "matching RTK publications (used by copilot-s menu r). preview/apply/list/restore never "
-                     "delete and free no disk space; purge-list/purge-preview/purge permanently delete ONE "
-                     "settled batch only after an exact phrase typed on the terminal."))
+        description=("Recoverable quarantine of finalized copilot-s run reports and their private raw data "
+                     "(used by copilot-s menu r). preview/apply/list/restore never delete and free no disk "
+                     "space; purge-list/purge-preview/purge permanently delete ONE settled batch only after an "
+                     "exact phrase typed on the terminal."))
     sub = parser.add_subparsers(dest="command")
     for name, help_text in (("preview", "list eligible run reports (read-only)"),
                             ("apply", "quarantine the previewed candidates read from stdin")):

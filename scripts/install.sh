@@ -35,6 +35,14 @@
 # copilot-task-report.py fetches and caches at runtime
 # (~/.copilot/task-reports/official-pricing-cache.json) — the installer
 # makes no network request and writes no pricing cache.
+#
+# Install and uninstall never interleave: a real (non-dry) install holds the
+# same exclusive lock as scripts/uninstall.sh
+# (~/.copilot-cli-toolkit/.uninstall.lock, flock, needs python3) for its
+# whole run, and refuses — before changing anything — while that lock is
+# busy or an interrupted/unfinished uninstall is pending
+# (~/.copilot-cli-toolkit/uninstall-journal.json; finish it with
+# scripts/uninstall.sh first). A dry run only checks for the journal.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -96,6 +104,98 @@ if [[ "$BIN_PREFIX" != /* ]]; then
   BIN_PREFIX="$(pwd)/$BIN_PREFIX"
 fi
 
+# Exclusive install/uninstall lock, shared with scripts/toolkit_uninstall.py.
+# The lock belongs to fd 8 of this shell (opened below, never closed until
+# exit): a short python3 child takes flock(2) on the inherited descriptor
+# after checking that it is a single-linked regular file you own and is
+# exactly the non-symlink entry at the lock path (checked again after the
+# lock is taken). The kernel releases it if this script
+# dies. Busy, unsafe or unavailable -> refuse, nothing changed.
+TOOLKIT_LOCK="$STATE_DIR/.uninstall.lock"
+TOOLKIT_LOCK_PY='
+import fcntl, os, stat, sys
+path = sys.argv[1]
+st = os.fstat(8)
+try:
+    lst = os.lstat(path)
+except OSError:
+    sys.exit(3)
+if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or stat.S_ISLNK(lst.st_mode)
+        or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino)):
+    sys.exit(3)
+try:
+    fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(1)
+except OSError:
+    sys.exit(2)
+# Re-check after locking: still the same single-linked entry at the path.
+st = os.fstat(8)
+try:
+    lst = os.lstat(path)
+except OSError:
+    sys.exit(3)
+if st.st_nlink != 1 or stat.S_ISLNK(lst.st_mode) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
+    sys.exit(3)
+'
+refuse_install() {
+  echo "Error: $*; nothing was changed." >&2
+  exit 1
+}
+stop_install() {
+  echo "Error: $*; the install stopped before its next change (re-run it once the cause is resolved)." >&2
+  exit 1
+}
+# Re-validated before every change: the lock path must still name the file
+# this shell holds locked on fd 8 (single-linked, not a symlink). A
+# replaced or re-linked lock means another install/uninstall could hold a
+# second lock, so the install stops.
+TOOLKIT_LOCK_CHECK_PY='
+import os, stat, sys
+st = os.fstat(8)
+try:
+    lst = os.lstat(sys.argv[1])
+except OSError:
+    sys.exit(3)
+ok = (st.st_nlink == 1 and stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(lst.st_mode)
+      and (st.st_dev, st.st_ino) == (lst.st_dev, lst.st_ino))
+sys.exit(0 if ok else 3)
+'
+toolkit_lock_check() {
+  $DRY_RUN && return 0
+  python3 -c "$TOOLKIT_LOCK_CHECK_PY" "$TOOLKIT_LOCK" \
+    || stop_install "the lock $TOOLKIT_LOCK was replaced or re-linked while this install held it (another install or uninstall may be running)"
+}
+if ! $DRY_RUN; then
+  command -v python3 >/dev/null 2>&1 || refuse_install "python3 is required to take the install/uninstall lock"
+  if [[ -L "$STATE_DIR" ]] || { [[ -e "$STATE_DIR" ]] && [[ ! -d "$STATE_DIR" ]]; }; then
+    refuse_install "$STATE_DIR is not a plain folder"
+  fi
+  mkdir -p "$STATE_DIR"
+  if [[ -L "$TOOLKIT_LOCK" ]] || { [[ -e "$TOOLKIT_LOCK" ]] && [[ ! -f "$TOOLKIT_LOCK" ]]; }; then
+    refuse_install "the lock $TOOLKIT_LOCK is not a regular file"
+  fi
+  exec 8>>"$TOOLKIT_LOCK" || refuse_install "cannot open the lock $TOOLKIT_LOCK"
+  lock_rc=0
+  python3 -c "$TOOLKIT_LOCK_PY" "$TOOLKIT_LOCK" || lock_rc=$?
+  case "$lock_rc" in
+    0) ;;
+    1) refuse_install "an uninstall (or another install) is running" ;;
+    *) refuse_install "cannot take the install/uninstall lock $TOOLKIT_LOCK safely" ;;
+  esac
+fi
+
+# Checked under the lock: a pending uninstall journal means an uninstall was
+# interrupted or could not finish its restores; installing now would change
+# the paths its plan refers to.
+UNINSTALL_JOURNAL="$STATE_DIR/uninstall-journal.json"
+if [[ -e "$UNINSTALL_JOURNAL" || -L "$UNINSTALL_JOURNAL" ]]; then
+  echo "Error: an unfinished uninstall is pending ($UNINSTALL_JOURNAL)." >&2
+  echo "Run scripts/uninstall.sh again to finish it first; nothing was changed." >&2
+  exit 1
+fi
+
+
 log() { echo -e "$*"; }
 run_note() { $DRY_RUN && log "${DIM}[dry-run]${RESET} $*" || true; }
 
@@ -123,6 +223,9 @@ is_managed_path() {
 record_managed_path() {
   local target="$1"
   $DRY_RUN && return 0
+  # The manifest write is a change too: never after the lock stopped
+  # matching.
+  toolkit_lock_check
   mkdir -p "$STATE_DIR"
   touch "$MANIFEST_FILE"
   if ! grep -Fxq "$target" "$MANIFEST_FILE"; then
@@ -165,6 +268,7 @@ remove_stale_managed_path() {
     return 0
   fi
 
+  toolkit_lock_check
   rm -f "$target"
   if [[ -f "$MANIFEST_FILE" ]]; then
     local grep_rc=0
@@ -194,65 +298,324 @@ backup_if_needed() {
   local dest="$1" want_target="$2"
   [[ -e "$dest" || -L "$dest" ]] || return 0
 
-  if [[ -L "$dest" ]]; then
+  if [[ "$MODE" == "symlink" && -L "$dest" ]]; then
     local current_target
     current_target="$(readlink "$dest")"
     if [[ "$current_target" == "$want_target" ]]; then
       return 0  # already correct
     fi
   fi
+  # (In --copy mode a symlink, even one to the source, is never "already
+  # correct": it is replaced below if managed, backed up otherwise.)
 
-  if is_managed_path "$dest"; then
+  if is_managed_path "$dest" && { [[ -L "$dest" ]] || [[ ! -d "$dest" ]]; }; then
     # Previously installed by this toolkit (e.g. a --copy install being
     # switched to --copy again, or a stale symlink target) — safe to
-    # replace directly, no user data at risk.
+    # replace directly, no user data at risk. Only a file or symlink is
+    # removed (never recursively); a folder now at a managed path is backed
+    # up below like any unmanaged entry.
     if $DRY_RUN; then
       run_note "replace previously-managed $dest"
     else
-      rm -rf "$dest"
+      toolkit_lock_check
+      rm -f "$dest"
     fi
     return 0
   fi
 
+  # Every backup gets its own freshly created folder
+  # backups/<timestamp>-<random>/ (mktemp -d: atomic, never an existing
+  # folder), so two backups within the same second can never land on, or
+  # overwrite, an earlier backup.
   local ts backup_dir backup_path
   ts="$(timestamp)"
-  backup_dir="$BACKUP_ROOT/$ts"
-  backup_path="$backup_dir$dest"
   if $DRY_RUN; then
-    run_note "back up existing $dest -> $backup_path"
+    run_note "back up existing $dest -> $BACKUP_ROOT/$ts-XXXXXX$dest"
   else
+    toolkit_lock_check
+    mkdir -p "$BACKUP_ROOT"
+    backup_dir="$(mktemp -d "$BACKUP_ROOT/$ts-XXXXXX")" || stop_install "cannot create a backup folder in $BACKUP_ROOT"
+    backup_path="$backup_dir$dest"
     mkdir -p "$(dirname "$backup_path")"
     mv "$dest" "$backup_path"
     mkdir -p "$STATE_DIR"
-    echo "$ts|$dest|$backup_path" >> "$STATE_DIR/backup-manifest.txt"
+    echo "$(basename "$backup_dir")|$dest|$backup_path" >> "$STATE_DIR/backup-manifest.txt"
     log "  ${YELLOW}backed up${RESET} pre-existing $dest -> ${DIM}$backup_path${RESET}"
   fi
 }
+
+# Remove every line equal to $1 from the install manifest: a fresh O_EXCL
+# temp file in the state folder, fsync, atomic rename over the manifest
+# (no fixed temp name, nothing reopened by path). Used only after a
+# placement found something else at the destination.
+TOOLKIT_MANIFEST_DROP_PY='
+import os, secrets, stat, sys
+state_dir, entry = sys.argv[1], sys.argv[2]
+name = "install-manifest.txt"
+dfd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    except FileNotFoundError:
+        sys.exit(0)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            sys.exit(3)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    lines = b"".join(chunks).split(b"\n")
+    target = os.fsencode(entry)
+    if target not in lines:
+        sys.exit(0)
+    kept = [line for line in lines if line and line != target]
+    tmp = ".%s.%s.tmp" % (name, secrets.token_hex(6))
+    out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    try:
+        os.fchmod(out, stat.S_IMODE(st.st_mode))
+        data = b"".join(line + b"\n" for line in kept)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(out, view):]
+        os.fsync(out)
+    finally:
+        os.close(out)
+    os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+'
+toolkit_manifest_drop() {
+  $DRY_RUN && return 0
+  toolkit_lock_check
+  python3 -c "$TOOLKIT_MANIFEST_DROP_PY" "$STATE_DIR" "$1" \
+    || stop_install "could not drop $1 from $MANIFEST_FILE; remove that line yourself before re-running the installer"
+}
+
+# Copy-mode placement that never replaces anything: the destination is
+# created with O_CREAT|O_EXCL|O_NOFOLLOW (fails if anything — even a
+# dangling symlink — appeared there after it was moved aside). Mode: the
+# source's permission bits under the umask, plus execute bits for commands.
+# Copy-mode placement that never replaces anything, bound to a pending
+# placement record ($STATE_DIR/install-pending.json, private, atomic):
+#   1. record {dest, no inode yet}; 2. create the destination with
+#   O_CREAT|O_EXCL|O_NOFOLLOW (fails if anything — even a dangling symlink —
+#   is there); 3. record its device/inode; 4. write, chmod, fsync.
+# The caller records the manifest line and then clears the record. If a run
+# stops anywhere in between, the next run's `resolve` removes the leftover
+# ONLY if it is provably this record's own file (recorded inode); without a
+# recorded inode, or with any other file there, it stops and changes
+# nothing (see below). Exit status 2: something already existed at the
+# destination (nothing written, record cleared); other non-zero: failed.
+# Mode: the source's permission bits under the umask, plus execute bits for
+# commands.
+TOOLKIT_PLACE_PY='
+import json, os, secrets, stat, sys
+
+PENDING = "install-pending.json"
+
+
+def open_state(state_dir):
+    return os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def write_pending(dfd, record):
+    data = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+    tmp = ".%s.%s.tmp" % (PENDING, secrets.token_hex(6))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, PENDING, src_dir_fd=dfd, dst_dir_fd=dfd)
+    os.fsync(dfd)
+
+
+def read_pending(dfd):
+    try:
+        fd = os.open(PENDING, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077:
+            raise ValueError("not a private regular file")
+        raw = os.read(fd, 65536)
+    finally:
+        os.close(fd)
+    rec = json.loads(raw.decode("utf-8"))
+    ok = (isinstance(rec, dict) and set(rec) == {"dest", "dev", "ino"} and isinstance(rec["dest"], str)
+          and rec["dest"].startswith("/")
+          and ((rec["dev"] is None and rec["ino"] is None)
+               or (isinstance(rec["dev"], int) and isinstance(rec["ino"], int))))
+    if not ok:
+        raise ValueError("malformed")
+    return rec
+
+
+def clear_pending(dfd):
+    try:
+        os.unlink(PENDING, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    os.fsync(dfd)
+
+
+cmd, state_dir = sys.argv[1], sys.argv[2]
+dfd = open_state(state_dir)
+if cmd == "place":
+    src, dest, make_exec = sys.argv[3], sys.argv[4], sys.argv[5] == "true"
+    umask = os.umask(0)
+    os.umask(umask)
+    mode = os.stat(src).st_mode & 0o777 & ~umask
+    if make_exec:
+        mode |= 0o111 & ~umask
+    with open(src, "rb") as f:
+        data = f.read()
+    write_pending(dfd, {"dest": dest, "dev": None, "ino": None})
+    try:
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        clear_pending(dfd)
+        sys.exit(2)
+    try:
+        st = os.fstat(fd)
+        write_pending(dfd, {"dest": dest, "dev": st.st_dev, "ino": st.st_ino})
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+elif cmd == "clear":
+    clear_pending(dfd)
+elif cmd in ("resolve", "check"):
+    # Exit 0: nothing pending (or the destination is gone: record cleared);
+    # 4: unreadable record; 5: something is at the destination that cannot
+    # be proven to be the file of the record; 6: the destination still has
+    # the recorded inode (an incomplete copy). Nothing is ever removed or
+    # modified here: 5 and 6 need you to check the path. "check" is the
+    # read-only (dry-run) variant.
+    try:
+        rec = read_pending(dfd)
+    except (OSError, ValueError, UnicodeDecodeError):
+        sys.exit(4)
+    if rec is None:
+        sys.exit(0)
+    try:
+        st = os.lstat(rec["dest"])
+    except FileNotFoundError:
+        st = None
+    if st is None:
+        if cmd == "resolve":
+            clear_pending(dfd)
+        sys.exit(0)
+    print(rec["dest"])
+    if (rec["ino"] is None or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+            or (st.st_dev, st.st_ino) != (rec["dev"], rec["ino"])):
+        sys.exit(5)
+    sys.exit(6)
+else:
+    sys.exit(64)
+'
+toolkit_place() {
+  python3 -c "$TOOLKIT_PLACE_PY" "$@"
+}
+
+# An earlier install that stopped during a copy left a pending placement
+# record ($STATE_DIR/install-pending.json). If its destination is gone the
+# record is cleared. If anything is there — even the very inode the record
+# names — the install stops and changes nothing: it never removes or
+# modifies that file, because a check followed by a delete cannot exclude
+# a concurrent replacement. Check the path yourself: remove it if it is the
+# incomplete toolkit copy, or remove the record if it is your own file (the
+# installer then backs it up as usual), then re-run.
+if [[ -d "$STATE_DIR" && ! -L "$STATE_DIR" ]]; then
+  pending_mode=resolve
+  $DRY_RUN && pending_mode=check
+  if ! $DRY_RUN; then
+    toolkit_lock_check
+  fi
+  pending_rc=0
+  pending_dest="$(python3 -c "$TOOLKIT_PLACE_PY" "$pending_mode" "$STATE_DIR")" || pending_rc=$?
+  case "$pending_rc" in
+    0) ;;
+    4) refuse_install "the pending placement record $STATE_DIR/install-pending.json is unreadable or not private; review it" ;;
+    5) refuse_install "an interrupted install left something at $pending_dest that cannot be proven to be the installer's incomplete copy (record $STATE_DIR/install-pending.json); it was left untouched — remove it yourself if it is an incomplete toolkit copy, or remove that record if it is your own file, then re-run" ;;
+    6) refuse_install "an interrupted install left an incomplete copy at $pending_dest (it still has the inode recorded in $STATE_DIR/install-pending.json); it was left untouched — remove it yourself (or, if you put your own file there, remove that record), then re-run" ;;
+    *) refuse_install "cannot check the pending placement record $STATE_DIR/install-pending.json" ;;
+  esac
+fi
 
 install_one() {
   # install_one SRC DEST [executable]
   local src="$1" dest="$2" make_exec="${3:-false}"
   local want_target="$src"
 
+  toolkit_lock_check
   mkdir_p "$(dirname "$dest")"
+  # Already exactly what this install would create: nothing to change.
+  if [[ "$MODE" == "symlink" && -L "$dest" && "$(readlink "$dest")" == "$want_target" ]] \
+     || { [[ "$MODE" == "copy" && -f "$dest" && ! -L "$dest" ]] && is_managed_path "$dest" && cmp -s "$src" "$dest"; }; then
+    if ! $DRY_RUN; then
+      if [[ "$MODE" == "copy" && "$make_exec" == "true" ]]; then
+        chmod +x "$dest"
+      fi
+      record_managed_path "$dest"
+    fi
+    log "  ${GREEN}installed${RESET} $dest -> $([[ "$MODE" == "symlink" ]] && echo "$src (symlink)" || echo "copy of $src") (already up to date)"
+    return 0
+  fi
   backup_if_needed "$dest" "$want_target"
 
   if $DRY_RUN; then
     if [[ "$MODE" == "symlink" ]]; then
-      run_note "ln -sf $src $dest"
+      run_note "ln -s $src $dest"
     else
       run_note "cp $src $dest"
     fi
     return 0
   fi
 
+  # Never replaces anything: if something appeared at $dest after it was
+  # moved aside, the install stops instead of overwriting it, and $dest is
+  # dropped from the manifest so a re-run backs that entry up instead of
+  # replacing it as toolkit-managed.
+  toolkit_lock_check
   if [[ "$MODE" == "symlink" ]]; then
-    ln -sf "$src" "$dest"
+    if ! ln -s "$src" "$dest"; then
+      toolkit_manifest_drop "$dest"
+      stop_install "$dest appeared while installing; it was not overwritten"
+    fi
   else
-    cp -f "$src" "$dest"
-    [[ "$make_exec" == "true" ]] && chmod +x "$dest"
+    # Bound to the pending placement record (see TOOLKIT_PLACE_PY): a copy
+    # that is created but not completed is recognised on the next run by
+    # its recorded inode — never inferred from the manifest, never backed
+    # up as your original.
+    local place_rc=0
+    toolkit_place place "$STATE_DIR" "$src" "$dest" "$make_exec" || place_rc=$?
+    if [[ $place_rc -eq 2 ]]; then
+      toolkit_manifest_drop "$dest"
+      stop_install "$dest appeared while installing; it was not overwritten"
+    elif [[ $place_rc -ne 0 ]]; then
+      stop_install "$dest could not be written completely; the next run of the installer replaces that incomplete copy (identified by the inode it recorded)"
+    fi
   fi
   record_managed_path "$dest"
+  if [[ "$MODE" != "symlink" ]]; then
+    toolkit_lock_check
+    toolkit_place clear "$STATE_DIR" || stop_install "could not clear $STATE_DIR/install-pending.json"
+  fi
   log "  ${GREEN}installed${RESET} $dest -> $([[ "$MODE" == "symlink" ]] && echo "$src (symlink)" || echo "copy of $src")"
 }
 
@@ -261,6 +624,9 @@ log "Repository: $REPO_ROOT"
 log ""
 
 # --- Executables ---
+# Keep this list (and the agents/instructions/config destinations below) in
+# sync with MANAGED_BIN_TOOLS / MANAGED_COPILOT_FILES in
+# scripts/toolkit_uninstall.py, which only removes that inventory.
 log "${BOLD}Executables${RESET} -> $BIN_PREFIX"
 mkdir_p "$BIN_PREFIX"
 install_one "$REPO_ROOT/bin/copilot-s" "$BIN_PREFIX/copilot-s" true
@@ -278,17 +644,6 @@ install_one "$REPO_ROOT/bin/copilot-model-refresh.py" "$BIN_PREFIX/copilot-model
 # evidence only) and says third-party comparisons are unavailable.
 install_one "$REPO_ROOT/bin/copilot_model_benchmarks.py" "$BIN_PREFIX/copilot_model_benchmarks.py"
 install_one "$REPO_ROOT/bin/copilot-session-report.py" "$BIN_PREFIX/copilot-session-report.py" true
-
-# --- Session-local RTK hook plugin (used only by `copilot-s --rtk`) ---
-# Installed file-by-file next to copilot-s so a --copy install finds it via
-# its own directory (a symlink install resolves the repo copy). It is only
-# ever loaded per launch with `copilot --plugin-dir`; it is NOT installed as
-# a Copilot plugin, and nothing here touches Copilot or RTK configuration.
-RTK_PLUGIN_SRC="$REPO_ROOT/bin/copilot-s-rtk-plugin"
-RTK_PLUGIN_DEST="$BIN_PREFIX/copilot-s-rtk-plugin"
-install_one "$RTK_PLUGIN_SRC/.claude-plugin/plugin.json" "$RTK_PLUGIN_DEST/.claude-plugin/plugin.json"
-install_one "$RTK_PLUGIN_SRC/hooks/hooks.json" "$RTK_PLUGIN_DEST/hooks/hooks.json"
-install_one "$RTK_PLUGIN_SRC/hooks/copilot-s-rtk-hook.py" "$RTK_PLUGIN_DEST/hooks/copilot-s-rtk-hook.py" true
 
 # --- Remove a stale pre-2.0 copilot-jira-report.py helper, if present ---
 # Only ever touches it when it's clearly this toolkit's own doing (see
@@ -345,6 +700,7 @@ install_one "$REPO_ROOT/config/model-role-catalog.json" "$COPILOT_HOME/model-rol
 if $DRY_RUN; then
   run_note "python3 $REPO_ROOT/bin/copilot-task-report.py ensure-marker (also runs one-time legacy migration)"
 elif command -v python3 >/dev/null 2>&1; then
+  toolkit_lock_check
   marker_warnings="$(python3 "$REPO_ROOT/bin/copilot-task-report.py" ensure-marker 2>&1 >/dev/null || true)"
   # Discard stdout (nothing useful there for this call), but never
   # silently drop stderr: a successful (exit 0) migration can still print
@@ -369,7 +725,16 @@ else
   if $DRY_RUN; then
     run_note "cp $REPO_ROOT/config/model-pricing.json $pricing_dest"
   else
-    cp "$REPO_ROOT/config/model-pricing.json" "$pricing_dest"
+    toolkit_lock_check
+    place_rc=0
+    toolkit_place place "$STATE_DIR" "$REPO_ROOT/config/model-pricing.json" "$pricing_dest" false || place_rc=$?
+    if [[ $place_rc -eq 2 ]]; then
+      stop_install "$pricing_dest appeared while installing; it was not overwritten"
+    elif [[ $place_rc -ne 0 ]]; then
+      stop_install "$pricing_dest could not be written completely; the next run of the installer replaces that incomplete copy (identified by the inode it recorded)"
+    fi
+    toolkit_lock_check
+    toolkit_place clear "$STATE_DIR" || stop_install "could not clear $STATE_DIR/install-pending.json"
     log "  ${GREEN}installed${RESET} $pricing_dest (initial copy — edit freely, future installs won't touch it)"
   fi
 fi
@@ -387,7 +752,16 @@ else
   if $DRY_RUN; then
     run_note "cp $REPO_ROOT/config/request-pricing.json $request_pricing_dest"
   else
-    cp "$REPO_ROOT/config/request-pricing.json" "$request_pricing_dest"
+    toolkit_lock_check
+    place_rc=0
+    toolkit_place place "$STATE_DIR" "$REPO_ROOT/config/request-pricing.json" "$request_pricing_dest" false || place_rc=$?
+    if [[ $place_rc -eq 2 ]]; then
+      stop_install "$request_pricing_dest appeared while installing; it was not overwritten"
+    elif [[ $place_rc -ne 0 ]]; then
+      stop_install "$request_pricing_dest could not be written completely; the next run of the installer replaces that incomplete copy (identified by the inode it recorded)"
+    fi
+    toolkit_lock_check
+    toolkit_place clear "$STATE_DIR" || stop_install "could not clear $STATE_DIR/install-pending.json"
     log "  ${GREEN}installed${RESET} $request_pricing_dest (initial copy — edit freely, future installs won't touch it)"
   fi
 fi

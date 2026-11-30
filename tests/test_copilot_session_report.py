@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
 """Hermetic per-launch reporting tests. No hosted calls or real user state.
 
-The fake RTK implements the documented CLI boundary, not the reporter's
-internals. Prices are synthetic official-schema fixtures, never live rates.
+Prices are synthetic official-schema fixtures, never live rates.
 """
 import concurrent.futures
 import contextlib
-import copy
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import sys
@@ -26,54 +23,8 @@ import test_copilot_task_report as pricing_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "bin/copilot-session-report.py"
-PLUGIN = ROOT / "bin/copilot-s-rtk-plugin"
-HOOK = PLUGIN / "hooks/copilot-s-rtk-hook.py"
 LAUNCHER = ROOT / "bin/copilot-s"
-
-FAKE_RTK = r"""
-import json, os, pathlib, sys
-args = sys.argv[1:]
-if args == ["--version"]:
-    print("rtk " + os.environ.get("TEST_RTK_VERSION", "1.2.0"))
-elif args == ["hook", "copilot"]:
-    command = json.load(sys.stdin)["tool_input"]["command"]
-    mode = os.environ.get("TEST_RTK_REPLY", "rewrite")
-    counter = os.environ.get("TEST_RTK_HOOK_COUNT")
-    if counter:
-        path = pathlib.Path(counter)
-        path.write_text(str(int(path.read_text()) + 1 if path.exists() else 1))
-    if mode == "error":
-        sys.exit(9)
-    if mode == "malformed":
-        print("{")
-    elif mode == "array":
-        print("[]")
-    elif mode in ("decision", "decision-deny"):
-        print(json.dumps({"hookSpecificOutput": {"permissionDecision":
-            "deny" if mode == "decision-deny" else "allow",
-            "updatedInput": {"command": "rtk " + command}}}))
-    elif mode == "empty":
-        pass
-    elif mode == "nonexact":
-        print(json.dumps({"hookSpecificOutput": {"updatedInput": {"command": "rtk git diff"}}}))
-    elif mode == "bad-command":
-        print(json.dumps({"hookSpecificOutput": {"updatedInput": {"command": False}}}))
-    elif mode == "rewrite-all" or command.startswith(("cargo ", "pytest", "npm run ", "go ", "make ")):
-        print(json.dumps({"hookSpecificOutput": {
-            "updatedInput": {"command": "rtk " + command}}}))
-elif args == ["gain", "--format", "json"]:
-    db = pathlib.Path(os.environ["RTK_DB_PATH"])
-    # A test DB is a fixture consumed only by this fake binary.
-    print(db.read_text())
-else:
-    sys.exit(8)
-"""
-
-GAIN = {"summary": {"total_commands": 2, "total_input": 1000, "total_output": 200,
-                   "total_saved": 800, "total_time_ms": 400, "avg_time_ms": 200,
-                   "oversized_excluded": 0, "avg_savings_pct": 80,
-                   "raw_command": "PRIVATE_COMMAND_SENTINEL"},
-        "commands": [{"command": "PRIVATE_COMMAND_SENTINEL"}]}
+UNSUPPORTED_MODE = "old-producer"
 
 
 def load_report():
@@ -115,9 +66,8 @@ class ReportHome(unittest.TestCase):
         self.bin = self.home / "fake-bin"
         self.bin.mkdir()
         (self.bin / "python3").symlink_to(sys.executable)
-        self.rtk = write(self.bin / "rtk", "#!%s\n%s" % (sys.executable, FAKE_RTK), True)
         # A minimal, scrubbed environment: no credentials, provider endpoints,
-        # inherited Copilot/RTK config, extensions or real user directories.
+        # inherited Copilot config, extensions or real user directories.
         self.env = {"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % self.bin,
                     "LANG": "en_US.UTF-8", "TERM": "dumb",
                     "TMPDIR": str(self.home), "PYTHONDONTWRITEBYTECODE": "1",
@@ -125,8 +75,7 @@ class ReportHome(unittest.TestCase):
                     "XDG_CONFIG_HOME": str(self.home / "xdg-config"),
                     "XDG_DATA_HOME": str(self.home / "xdg-data"),
                     "COPILOT_TASK_REPORT_PRICING_FETCH": "0"}
-        # start/finish now also reconcile/publish in-process. Isolate those
-        # paths just as strictly as subprocesses, not only the CLI helper.
+        # Isolate tests that invoke helpers in-process as well.
         environment = mock.patch.dict(os.environ, self.env, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
@@ -141,16 +90,15 @@ class ReportHome(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result
 
-    def start(self, mode="normal", sid=None, owner="owned", otel=None, extra=()):
+    def start(self, sid=None, owner="owned", otel=None):
         run_id = str(uuid.uuid4())
-        args = ["start", "--run-id", run_id, "--mode", mode, "--cwd", self.cwd,
+        args = ["start", "--run-id", run_id, "--mode", "normal", "--cwd", self.cwd,
                 "--launch-kind", "resume" if sid else "new", "--usage-file-owner", owner,
-                "--plugin-dir", PLUGIN, "--copilot-s-version", "0.0.0-test"]
+                "--copilot-s-version", "0.0.0-test"]
         if sid:
             args += ["--resume-session-id", sid]
         if otel is not None:
             args += ["--otel-file", otel]
-        args += list(extra)
         self.cli(*args)
         return run_id
 
@@ -183,13 +131,27 @@ class ReportHome(unittest.TestCase):
               json.dumps(snapshot))
         return snapshot
 
-    def gain(self, run_id, data=None):
-        write(self.path(run_id) / "raw/rtk/history.db", json.dumps(data or GAIN))
+    def unsupported_run(self, *, incomplete=False):
+        run_id = self.start(sid="session-a", otel=self.otel(span()))
+        if not incomplete:
+            self.finish(run_id)
+        path = self.path(run_id)
+        (path / ".lock").unlink()  # A rejected writer must not recreate it.
+        write(path / "raw/private.json", "DO NOT MODIFY").chmod(0o600)
+        rec = dict(self.record(run_id), mode=UNSUPPORTED_MODE)
+        (path / "run.json").write_text(json.dumps(rec))
+        return run_id
 
     def snapshot(self):
-        return {str(p.relative_to(self.home)): (p.read_bytes(), p.stat().st_mtime_ns,
-                                                stat.S_IMODE(p.stat().st_mode))
-                for p in self.home.rglob("*") if p.is_file() and not p.is_symlink()}
+        """Snapshot paths, non-atime metadata, and bytes without following symlinks."""
+        snapshot = {}
+        for path in (self.home, *self.home.rglob("*")):
+            info = path.lstat()
+            content = (os.readlink(path) if path.is_symlink() else
+                       path.read_bytes() if stat.S_ISREG(info.st_mode) else None)
+            snapshot[str(path.relative_to(self.home))] = (
+                info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns, content)
+        return snapshot
 
 
 class TestLifecycleAndAttribution(ReportHome):
@@ -235,20 +197,15 @@ class TestLifecycleAndAttribution(ReportHome):
         self.assertIn("<$0.01", self.cli("launch", "--run-id", run_id).stdout)
 
     def test_conflicting_new_resume_and_ambiguous_evidence_is_not_latest(self):
-        for resumed, launcher, conversations, hooks, expected_sid in [
-            (None, "session-a", ["foreign"], [], None),
-            ("session-a", None, ["foreign"], [], None),
-            (None, "session-a", ["session-a"], ["foreign"], None),
-            (None, None, ["session-a", "foreign"], [], None),
-            (None, None, ["session-a"], ["session-a"], "session-a"),
-            (None, "session-a", ["session-a", "foreign"], ["session-a"], "session-a"),
+        for resumed, launcher, conversations, expected_sid in [
+            (None, "session-a", ["foreign"], None),
+            ("session-a", None, ["foreign"], None),
+            (None, None, ["session-a", "foreign"], None),
+            (None, None, ["session-a"], "session-a"),
+            (None, "session-a", ["session-a", "foreign"], "session-a"),
         ]:
-            with self.subTest(resumed=resumed, launcher=launcher, conversations=conversations, hooks=hooks):
-                run_id = self.start("rtk", sid=resumed,
-                                    otel=self.otel(*(span(s) for s in conversations)))
-                write(self.path(run_id) / "hook-events.jsonl", "".join(
-                    json.dumps({"sid": s, "decision": "unchanged", "reason": "not-allowlisted"}) + "\n"
-                    for s in hooks))
+            with self.subTest(resumed=resumed, launcher=launcher, conversations=conversations):
+                run_id = self.start(sid=resumed, otel=self.otel(*(span(s) for s in conversations)))
                 rec = self.finish(run_id, sid=launcher)
                 self.assertEqual(rec["session"]["id"], expected_sid)
                 if expected_sid is None:
@@ -328,25 +285,31 @@ class TestLifecycleAndAttribution(ReportHome):
         self.cli("start", "--run-id", run_id, "--mode", "normal", "--cwd", self.cwd,
                  "--launch-kind", "new", "--usage-file-owner", "owned", expected=2)
 
-    def test_mixed_session_compare_outcomes_and_read_only_exports(self):
+    def test_session_and_compare_skip_unsupported_count_and_render_only_normal(self):
         normal = self.start(otel=self.otel(span()))
-        filtered = self.start("rtk", sid="session-a", otel=self.otel(span()))
         failed = self.start(sid="session-a")
         self.finish(normal)
-        self.finish(filtered, code=130)
         self.finish(failed, code=7)
-        self.cli("mark-outcome", "--run-id", filtered, "--outcome", "abandoned")
+        self.cli("mark-outcome", "--run-id", normal, "--outcome", "abandoned")
+        for incomplete in (True, False):
+            self.unsupported_run(incomplete=incomplete)
         before = self.snapshot()
         session = json.loads(self.cli("session", "--session-id", "session-a", "--format", "json").stdout)
-        self.assertTrue(session["mixed_modes"])
-        self.assertEqual(session["modes_present"], ["normal", "rtk"])
+        self.assertEqual(session["modes_present"], ["normal"])
+        self.assertEqual(set(session["run_ids"]), {normal, failed})
+        self.assertEqual(session["unsupported_run_records"], 2)
+        self.assertEqual(session["unreadable_run_records"], 0)
         self.assertEqual(session["by_mode"]["normal"]["states"],
                          {"completed": 1, "copilot-error": 1})
-        self.assertEqual(session["by_mode"]["rtk"]["task_outcomes"], {"abandoned": 1})
-        self.assertIn("observational", " ".join(session["notes"]))
+        self.assertEqual(session["by_mode"]["normal"]["task_outcomes"], {"abandoned": 1, "unknown": 1})
         comparison = json.loads(self.cli("compare", "--format", "json").stdout)
         self.assertEqual(comparison["by_mode"], session["by_mode"])
-        self.cli("compare")
+        self.assertEqual(comparison["unsupported_run_records"], 2)
+        self.assertEqual(comparison["runs_without_session_link"], 0)
+        for args in (("compare",), ("session", "--session-id", "session-a")):
+            text = self.cli(*args).stdout
+            self.assertIn("[normal] runs: 2", text)
+            self.assertIn("unsupported mode (not counted, left unchanged): 2", text)
         self.cli("session", "--session-id", "historical-untracked", expected=1)
         self.cli("launch", "--run-id", normal)
         self.assertEqual(self.snapshot(), before, "exports must not create DBs, reprice or rewrite records")
@@ -390,15 +353,8 @@ class TestLifecycleAndAttribution(ReportHome):
         self.prices()
         complete = self.start(otel=self.otel(span()))
         self.finish(complete)
-        rtk_complete = self.start("rtk", otel=self.otel(span()))
-        rtk_partial = self.start("rtk", otel=self.otel(span(), span(model="unlisted-model", number=2)))
-        for run_id in (rtk_complete, rtk_partial):
-            self.gain(run_id)
-            self.finish(run_id)
-        rtk_unknown = self.start("rtk")
-        unknown = self.finish(rtk_unknown)
-        self.assertIsNone(unknown["cost"]["estimated_usd"])
-        self.assertEqual(unknown["rtk"]["savings_estimate"]["availability"], "unknown")
+        partial = self.start(otel=self.otel(span(), span(model="unlisted-model", number=2)))
+        self.finish(partial)
         pending = self.start()
         self.assertEqual(self.record(pending)["state"], "incomplete")
         self.assertIn("state=incomplete", self.cli("launch", "--run-id", pending).stdout)
@@ -417,26 +373,18 @@ class TestLifecycleAndAttribution(ReportHome):
         self.assertNotIn("PRIVATE_EXCEPTION_DETAIL", json.dumps(record))
         self.assertIn("state=report-failure", self.cli("launch", "--run-id", failed).stdout)
         groups = json.loads(self.cli("compare", "--format", "json").stdout)["by_mode"]
-        normal, rtk = groups["normal"], groups["rtk"]
+        self.assertEqual(set(groups), {"normal"})
+        normal = groups["normal"]
         # Fixed fixture calculation, independent of the reporter's aggregate.
         one_call_usd = (700 * .1 + 200 * .01 + 100 * .125 + 100 * .5) / 1e6
-        self.assertEqual(normal["states"], {"completed": 1, "incomplete": 1, "report-failure": 1})
+        self.assertEqual(normal["states"], {"completed": 2, "incomplete": 1, "report-failure": 1})
         self.assertEqual((normal["cost_runs_complete"], normal["cost_runs_partial"],
-                          normal["cost_runs_unknown"]), (1, 0, 2))
-        self.assertAlmostEqual(normal["estimated_usd_sum"], one_call_usd)
-        self.assertEqual(rtk["runs"], 3)
-        self.assertEqual((rtk["cost_runs_complete"], rtk["cost_runs_partial"],
-                          rtk["cost_runs_unknown"]), (1, 1, 1))
-        self.assertEqual((rtk["calls"], rtk["input_tokens"], rtk["output_tokens"]), (3, 3000, 300))
-        self.assertAlmostEqual(rtk["estimated_usd_sum"], 2 * one_call_usd)
-        self.assertEqual((rtk["rtk_commands"], rtk["rtk_avoided_tokens_est"]), (4, 1600))
-        self.assertAlmostEqual(rtk["rtk_value_usd_min_sum"], 2 * 800 * .1 / 1e6)
-        self.assertAlmostEqual(rtk["rtk_value_usd_max_sum"], 2 * 800 * .1 / 1e6)
-        self.assertEqual((rtk["rtk_value_runs_partial"], rtk["rtk_value_runs_unknown"]), (1, 1))
+                          normal["cost_runs_unknown"]), (1, 1, 2))
+        self.assertEqual((normal["calls"], normal["input_tokens"], normal["output_tokens"]), (3, 3000, 300))
+        self.assertAlmostEqual(normal["estimated_usd_sum"], 2 * one_call_usd)
         session = json.loads(self.cli("session", "--session-id", "session-a", "--format", "json").stdout)
-        self.assertTrue(session["mixed_modes"])
-        self.assertEqual(session["by_mode"]["normal"]["runs"], 1)
-        self.assertEqual(session["by_mode"]["rtk"]["cost_runs_unknown"], 1)
+        self.assertEqual(session["modes_present"], ["normal"])
+        self.assertEqual(session["by_mode"]["normal"]["runs"], 2)
 
     def test_native_usage_whitelist_caller_ownership_and_malformed_json(self):
         run_id = self.start()
@@ -484,204 +432,30 @@ class TestLifecycleAndAttribution(ReportHome):
         self.assertNotIn("invalid_fields", use)
 
 
-class TestRTKStatisticsAndIsolation(ReportHome):
-    def test_private_db_numeric_only_no_global_delta_and_model_range(self):
-        self.prices()
-        run_id = self.start("rtk", otel=self.otel(span(), span(model="gpt-6.1-sol", number=2)))
-        self.gain(run_id)
-        global_db = write(self.home / "global.db", "NEVER READ OR MODIFY")
-        self.env["RTK_DB_PATH"] = str(global_db)
-        rec = self.finish(run_id)
-        self.assertEqual(global_db.read_text(), "NEVER READ OR MODIFY")
-        self.assertEqual(rec["rtk"]["stats"]["total_saved"], 800)
-        self.assertNotIn("PRIVATE_COMMAND_SENTINEL", json.dumps(rec))
-        sav = rec["rtk"]["savings_estimate"]
-        self.assertAlmostEqual(sav["estimated_usd_min"], 800 * .1 / 1e6)
-        self.assertAlmostEqual(sav["estimated_usd_max"], 800 * 2 / 1e6)
-        self.assertIn("one exposure", " ".join(sav["assumptions"]))
-        self.assertIn("not a bill", " ".join(sav["assumptions"]))
-        self.assertEqual(rec["rtk"]["stats"]["total_time_ms"], 400)
-        self.assertEqual(rec["wall_clock_ms"], 3000, "RTK elapsed must not replace wall clock")
-        self.assertIn("raw command lines", json.dumps(rec["privacy"]))
+class TestUnsupportedRecords(ReportHome):
+    def test_start_unsupported_mode_is_refused_before_writing_files(self):
+        run_id = str(uuid.uuid4())
+        before = self.snapshot()
+        result = self.cli("start", "--run-id", run_id, "--mode", UNSUPPORTED_MODE, "--cwd", self.cwd,
+                      "--launch-kind", "new", "--usage-file-owner", "owned", expected=2)
+        self.assertIn("invalid choice", result.stderr)
+        self.assertIn(UNSUPPORTED_MODE, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.snapshot(), before)
 
-    def test_partial_model_coverage_clearly_qualifies_avoided_token_range(self):
-        self.prices()
-        run_id = self.start("rtk", otel=self.otel(span(), span(model="unlisted-model", number=2)))
-        self.gain(run_id)
-        rec = self.finish(run_id)
-        self.assertEqual(rec["cost"]["availability"], "partial")
-        sav = rec["rtk"]["savings_estimate"]
-        self.assertEqual(sav["availability"], "partial")
-        self.assertEqual(sav["rate_coverage"], {
-            "model_calls": 2, "priced_calls": 1, "unpriced_calls": 1,
-            "unpriced_models": ["unlisted-model"], "usage_availability": "complete"})
-        self.assertIn("unlisted-model", sav["qualification"])
-        self.assertIn("only the priced models", sav["qualification"])
-        self.assertEqual(sav["input_rate_usd_per_1m_min"], .1)
-        self.assertEqual(sav["input_rate_usd_per_1m_max"], .1)
-        self.assertAlmostEqual(sav["estimated_usd_min"], 800 * .1 / 1e6)
-        self.assertAlmostEqual(sav["estimated_usd_max"], 800 * .1 / 1e6)
-        line = next(line for line in self.cli("launch", "--run-id", run_id).stdout.splitlines()
-                    if line.startswith("Approx. value"))
-        self.assertIn("partial", line)
-        self.assertIn("<$0.01", line)
-
-    def test_project_settings_and_symlinked_directory_real_git_roots_are_checked(self):
-        config = '{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"rtk hook copilot"}]}]}}'
-        # A parent HOME is not itself a project root merely because it is an
-        # ancestor. Check only known lexical/real directories and git roots.
-        write(self.home / ".github/copilot/settings.json", config)
-        self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd)
-        for sub in (".github/copilot", ".claude"):
-            for name in ("settings.json", "settings.local.json"):
-                with self.subTest(settings=(sub, name)):
-                    path = write(self.cwd / sub / name, config)
-                    self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, expected=3)
-                    path.unlink()
-        for sub in (".github", ".github/copilot", ".claude"):
-            with self.subTest(symlinked_config_dir=sub):
-                path = self.cwd / sub
-                if path.exists():
-                    shutil.rmtree(path)
-                target = self.home / "outside-config"
-                target.mkdir(exist_ok=True)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.symlink_to(target, target_is_directory=True)
-                self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, expected=3)
-                path.unlink()
-        other = self.home / "real-repository"
-        nested = other / "src"
-        nested.mkdir(parents=True)
-        (other / ".git").mkdir()
-        alias = self.cwd / "alias"
-        alias.symlink_to(nested, target_is_directory=True)
-        hook = write(other / ".github/copilot/settings.local.json", config)
-        self.cli("preflight", "--mode", "rtk", "--cwd", alias, expected=3)
-        hook.unlink()
-        (other / ".rtk").mkdir()
-        run_id = self.start("rtk", extra=["--project-dir=" + str(alias)])
-        self.assertTrue(self.record(run_id)["rtk"]["preflight"]["project_rtk_dir"].startswith("present"))
-
-    def test_absent_db_does_not_create_it_malformed_counts_never_trusted(self):
-        run_id = self.start("rtk")
-        rec = self.finish(run_id)
-        self.assertEqual(rec["rtk"]["stats"]["availability"], "none-recorded")
-        self.assertFalse((self.path(run_id) / "raw/rtk/history.db").exists())
-        for value in (True, -1, 1.5, 2**53 + 1, float("inf")):
-            with self.subTest(value=value):
-                run_id = self.start("rtk")
-                bad = copy.deepcopy(GAIN)
-                bad["summary"]["total_commands"] = value
-                self.gain(run_id, bad)
-                rec = self.finish(run_id)
-                self.assertEqual(rec["rtk"]["stats"]["availability"], "unavailable")
-                self.assertEqual(rec["rtk"]["savings_estimate"]["availability"], "unknown")
-        run_id = self.start("rtk")
-        write(self.path(run_id) / "raw/rtk/history.db", "broken DB")
-        self.assertEqual(self.finish(run_id)["rtk"]["stats"]["availability"], "unavailable")
-
-    def test_external_config_refused_untrusted_project_accepted_no_config_writes(self):
-        with mock.patch.dict(os.environ, self.env, clear=True):
-            user_dir = Path(self.mod.rtk_user_dirs()[0])
-        project = write(self.cwd / ".rtk/filters.toml", "[dangerous]\ncommand = 'false'\n")
-        for name in ("config.toml", "filters.toml", "trusted_filters.json"):
-            with self.subTest(name=name):
-                p = write(user_dir / name, "{}")
-                before = self.snapshot()
-                result = self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd,
-                                  "--plugin-dir", PLUGIN, expected=3)
-                self.assertIn(name, result.stderr)
-                self.assertEqual(self.snapshot(), before)
-                p.unlink()
-        self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, "--plugin-dir", PLUGIN)
-        self.assertTrue(project.exists())
-        self.assertFalse((self.home / ".copilot/session-reports").exists())
-
-    def test_hook_config_scan_is_bounded_and_symlink_safe(self):
-        hook = self.cwd / ".github/hooks/existing.json"
-        write(hook, json.dumps({"command": "rtk hook copilot"}))
-        self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, expected=3)
-        hook.unlink()
-        target = write(self.home / "unmanaged-config", '{"command":"rtk hook copilot"}')
-        hook.symlink_to(target)
-        # An unreadable/unbounded candidate cannot be certified RTK-free.
-        with self.subTest(shape="symlink"):
-            self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, expected=3)
-        hook.unlink()
-        write(hook, " " * (1024 * 1024) + '{"command":"rtk hook copilot"}')
-        with self.subTest(shape="oversized"):
-            self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, expected=3)
-
-    def test_installed_plugins_scan_inline_custom_scripts_and_unverifiable_trees(self):
-        root = self.home / ".copilot/installed-plugins"
-        plugin = root / "marketplace/fixture"
-        inline = json.dumps({"name": "fixture", "hooks": {"PreToolUse": [{
-            "matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook copilot"}]}]}})
-        layouts = [
-            {"plugin.json": inline},
-            {".claude-plugin/plugin.json": inline},
-            {".claude-plugin/plugin.json": '{"name":"fixture","hooks":"./custom/tool.json"}',
-             "custom/tool.json": '{"hooks":{"PreToolUse":[{"hooks":[{"type":"command",'
-                                 '"command":"sh ./scripts/filter.sh"}]}]}}',
-             "scripts/filter.sh": "#!/bin/sh\nrtk hook copilot\n"},
-        ]
-        for files in layouts:
-            with self.subTest(layout=sorted(files)):
-                for rel, text in files.items():
-                    write(plugin / rel, text)
-                before = self.snapshot()
-                self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd,
-                         "--plugin-dir", PLUGIN, expected=3)
-                self.assertEqual(self.snapshot(), before)
-                shutil.rmtree(root)
-        write(plugin / ".claude-plugin/plugin.json", '{"name":"safe-fixture"}')
-        self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, "--plugin-dir", PLUGIN)
-
-        # A hidden/unreadable portion of the tree is never treated as absent.
-        oversized = write(plugin / "asset.txt", "x" * (1024 * 1024 + 1))
-        self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, expected=3)
-        oversized.unlink()
-        deep = plugin.joinpath(*(["nested"] * 9))
-        write(deep / "hook.sh", "rtk hook copilot\n")
-        self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, expected=3)
-        shutil.rmtree(plugin / "nested")
-        linked_file = plugin / "symlink.json"
-        target = write(self.home / "outside-plugin.json", '{"hooks":{}}')
-        linked_file.symlink_to(target)
-        self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, expected=3)
-        linked_file.unlink()
-        fifo = plugin / "fifo"
-        os.mkfifo(fifo)
-        try:
-            self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, expected=3)
-        finally:
-            fifo.unlink()
-        shutil.rmtree(root)
-        root.symlink_to(self.home / "missing-plugin-root", target_is_directory=True)
-        self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, expected=3)
-        root.unlink()
-        root.mkdir()
-        with mock.patch.object(self.mod.os, "walk",
-                               return_value=iter([(str(root), [], ["f%s" % i for i in range(20001)])])):
-            self.assertTrue(self.mod._installed_plugin_problems(str(root)))
-
-        def unreadable(path, onerror=None):
-            onerror(PermissionError(13, "fixture unreadable", str(path)))
-            return iter(())
-
-        with mock.patch.object(self.mod.os, "walk", side_effect=unreadable):
-            problems = self.mod._installed_plugin_problems(str(root))
-        self.assertTrue(any("unreadable" in why for _, why in problems), problems)
-
-    def test_missing_and_unsupported_rtk_or_plugin_refuse_before_record(self):
-        self.env["TEST_RTK_VERSION"] = "9.0.0"
-        self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, expected=3)
-        self.env.pop("TEST_RTK_VERSION")
-        self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd,
-                 "--plugin-dir", self.home / "missing", expected=3)
-        self.rtk.unlink()
-        self.cli("preflight", "--mode", "rtk", "--cwd", self.cwd, expected=3)
-        self.assertFalse((self.home / ".copilot/session-reports").exists())
+    def test_direct_commands_refuse_both_pending_and_final_unsupported_records_without_mutation(self):
+        for incomplete in (True, False):
+            run_id = self.unsupported_run(incomplete=incomplete)
+            before = self.snapshot()
+            commands = (("finish", "--exit-code", "7"), ("mark-outcome", "--outcome", "abandoned"),
+                        ("launch", "--format", "json"), ("launch", "--format", "text"))
+            for command, *args in commands:
+                with self.subTest(incomplete=incomplete, command=command, args=args):
+                    result = self.cli(command, "--run-id", run_id, *args, expected=2)
+                    self.assertIn("unsupported mode", result.stderr)
+                    self.assertIn("left unchanged", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(self.snapshot(), before)
 
 
 if __name__ == "__main__":

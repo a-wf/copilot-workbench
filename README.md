@@ -105,14 +105,10 @@ sessions may need a reload or restart.
   token counts, model-call time, reasoning-effort intent, and an estimated
   USD cost to a cumulative Markdown report for the task associated with
   your current git branch (or a free-form task name/ID you provide).
-- **Per-launch session reports and opt-in RTK mode** — every `copilot-s`
-  launch gets a metadata-only run record (exact session link or `unknown`,
-  exit status, wall clock, OTEL calls/tokens, a frozen estimated cost);
-  `copilot-s --rtk` runs one launch with a session-local
-  [RTK](https://github.com/rtk-ai/rtk) 1.2.0 hook for simple test/build
-  commands, with isolated per-launch RTK statistics, so normal and RTK runs
-  can be compared (observationally). See
-  [Per-launch session reports and RTK mode](#per-launch-session-reports-and-rtk-mode---rtk).
+- **Per-launch session reports** — every `copilot-s` launch gets a
+  metadata-only run record (exact session link or `unknown`, exit status,
+  wall clock, OTEL calls/tokens, a frozen estimated cost). See
+  [Per-launch session reports](#per-launch-session-reports).
 - **7-role agent pipeline** — `discovery`, `planner`, `coder`,
   `senior-coder`, `reviewer`, `tester`, `test-reviewer`, wired together by
   an orchestrator with explicit task tiers; all source/code changes,
@@ -192,8 +188,6 @@ synthetic data for documentation purposes.)
 - [GitHub Copilot CLI](https://github.com/github/copilot-cli) (`copilot`)
   installed and on `PATH`.
 - `git` (for task-key-from-branch detection, and for `scripts/update.sh`).
-- Optional, only for `copilot-s --rtk`: [RTK](https://github.com/rtk-ai/rtk)
-  **1.2.0** on `PATH` (other versions are refused).
 
 ## Quick install
 
@@ -210,7 +204,6 @@ This installs:
 |---|---|---|
 | `copilot-s`, `copilot-task-report.py`, `copilot-session-cleanup.py`, `copilot-report-cleanup.py`, `copilot-model-refresh.py`, `copilot-session-report.py` | `~/.local/bin/` | symlink by default (or plain file copy with `--copy`) |
 | Libraries loaded from the tools' own directory: `copilot_quarantine_purge.py` (cleanup purge engine), `copilot_model_benchmarks.py` (menu `p` third-party comparison registry/parser) | `~/.local/bin/` | symlink (or copy with `--copy`); not commands |
-| Session-local RTK hook plugin (`copilot-s --rtk` only) | `~/.local/bin/copilot-s-rtk-plugin/` | symlink (or copy with `--copy`), file by file; loaded per launch with `--plugin-dir`, **never** installed as a Copilot plugin |
 | 7 agent definitions | `~/.copilot/agents/` | symlink (or copy with `--copy`) |
 | Orchestrator instructions | `~/.copilot/copilot-instructions.md` | symlink (or copy with `--copy`) |
 | Legacy pricing table (inactive) | `~/.copilot/task-reports/model-pricing.json` | **copied once, only if absent** — your edits are never overwritten; no longer used by the report |
@@ -219,7 +212,8 @@ This installs:
 
 Make sure `~/.local/bin` is on your `PATH`. Any pre-existing file at an
 install destination is backed up (never deleted) before being replaced —
-see `scripts/install.sh --help`.
+see `scripts/install.sh --help`. The installer refuses to run while an
+unfinished uninstall is pending (see [Uninstall / update](#uninstall--update)).
 
 > **Symlink mode and your checkout are linked.** By default every installed
 > file (except the copied pricing configs) is a symlink pointing back into *this*
@@ -243,7 +237,6 @@ copilot-s --task ABC-123      # alias for --report (kept for convenience; --repo
                                # the canonical/documented flag name for this toolkit)
 copilot-s --help               # show usage/features and exit (safe: never launches copilot)
 copilot-s --version | -v       # print the copilot-s version and exit (safe: never launches copilot)
-copilot-s --rtk                # this one launch in RTK mode (opt-in, never remembered)
 copilot-s --session-report ID  # read-only per-launch report for a session (never launches copilot)
 ```
 
@@ -262,6 +255,28 @@ Wrapper options are recognized only before `--` and outside known native
 value operands. The `--` marker and everything after it pass through
 unchanged; enforced model options and any prompted name go before it.
 
+### Changing where a session appears
+
+Choose `m` in the session menu, select one displayed session, and enter an
+existing destination directory. Use an absolute or relative path, or `~` /
+`~/…` for your home directory. Enter spaces literally, without quotes;
+pipes and control characters are not supported. Check the old and new list
+locations, then type exactly `yes` to apply the change. Enter or any other
+confirmation cancels.
+
+The session will appear in the destination's `copilot-s` list when your
+shell's `$PWD` matches that path exactly. Symlink spellings are kept, so
+use the same path to enter the directory. To change it back, use `m` again
+from the destination or from `copilot-s --all`. If the move leaves the
+local list empty, choose `a` explicitly to enter the all-sessions view
+and its wider cleanup scope, or start a new session or quit.
+
+This only updates the `copilot-s` index. Nothing moves: Copilot's recorded
+working directory, files, and conversation stay the same. Directory-scoped
+empty-session cleanup still uses the recorded working directory, not the
+list location. Deleting the session still removes the actual session and
+its history, not just its list entry.
+
 ### Cleaning up empty sessions (recoverable)
 
 Menu option `c) Clean up empty sessions (recoverable)` previews, then — only
@@ -274,8 +289,10 @@ filesystem (a different filesystem, or a system without macOS
 batch records every step, including the session-list rows before they are
 removed.
 
-- **Scope:** the current directory's exact cwd, or every directory when the
-  list is showing all sessions (`--all`/`a`).
+- **Scope:** sessions whose recorded `workspace.yaml` working directory
+  exactly matches the current directory, or every directory when the
+  list is showing all sessions (`--all`/`a`). List locations set by `m`
+  do not affect cleanup scope.
 - **Eligible only if all hold:** the directory is an exact UUID and contains
   only a regular `workspace.yaml` — alone, or together with the complete,
   untouched empty scaffold some Copilot CLI versions create for a never-used
@@ -333,9 +350,9 @@ Quarantine is never purged automatically — purge a batch explicitly (menu
 `x`, see [Permanently purging a quarantine batch](#permanently-purging-a-quarantine-batch-menu-x-and-r--4-irreversible))
 once you are sure you do not need it.
 
-### Cleaning run reports and private RTK data (menu `r`, recoverable)
+### Cleaning run reports (menu `r`, recoverable)
 
-Menu option `r) Clean run reports and private RTK data (recoverable)` — in
+Menu option `r) Clean run reports (recoverable)` — in
 the session list **and** in the "No saved sessions found" menu, so old
 reports can be managed even without saved sessions — opens a small submenu:
 
@@ -362,50 +379,49 @@ The helper is found next to `copilot-s` (falling back to
 - **Scope — all workspaces:** every per-launch run report under
   `~/.copilot/session-reports/runs/<run-id>/` (run records do not store the
   working directory, so there is no current-directory filter), each moved as
-  a whole folder: `run.json`, the hook log and the private `raw/` folder
-  (Copilot's usage file; for RTK launches RTK's own history DB, tee/recall
-  stores, config and preflight folders) — plus, for RTK launches, the run's
-  own publication `~/.copilot/copilot-s-rtk-export/v1/runs/<run-id>.json`.
-- **Never touched:** the global RTK database/config, Copilot's
-  session-state, logs and OTEL files (paths recorded inside `run.json` are
-  never used), publications without a run report, and reports under a
+  a whole folder: `run.json` and the private `raw/` folder (Copilot's usage
+  file).
+- **Never touched:** Copilot's session-state, logs and OTEL files (paths
+  recorded inside `run.json` are never used), any other folder below
+  `~/.copilot`, run records of an unsupported mode, and reports under a
   custom `COPILOT_SESSION_REPORTS_DIR` (preview/apply refuse to run while it
   points elsewhere than the default root). Each launch is handled on its
   own; other launches and resumes of the same session are never touched.
 - **Eligible only if all hold (fail closed):** a finalized launch —
   `completed`, `copilot-error` or `interrupted` — whose record has schema
   `copilot-s.session-run` with integer `schema_version` 1, the folder's run
-  id, a known mode/launch kind, a state/outcome/state-reason consistent
+  id, mode `normal`, a known launch kind, a state/outcome/state-reason consistent
   with an integer exit code, and valid, ordered `created_at` ≤
   `launched_at` ≤ `ended_at` ≤ `finalized_at`; finalized **and** every file
   last changed more than 24h ago (the opt-in only waives this minimum age;
   nothing may be in the future); plain private files and folders only (no
   symlink, hard link, FIFO/socket/device, foreign owner, group/world-writable
-  entry or other filesystem; bounded size and depth); an RTK publication, if
-  present, is a private regular file of schema `copilot-s.rtk-launch` v1 for
-  the same RTK run; the run id is not in the current environment; and a
-  system `lsof` (macOS/Linux) positively reports that nothing has the run
-  folder, any file/folder inside it, or its publication open. Incomplete
-  (active), `report-failure`, RTK-preflight-failed, unknown or malformed
-  runs are **always** kept, whatever their age. The preview shows kept runs
+  entry or other filesystem; bounded size and depth); the run id is not in
+  the current environment; and a system `lsof` (macOS/Linux) positively
+  reports that nothing has the run folder or any file/folder inside it
+  open. Incomplete (active), `report-failure`, unknown, unsupported-mode or
+  malformed runs are **always** kept, whatever their age. The preview shows kept runs
   counted by reason; at most 100 runs per batch.
 - **Moves, never deletes:** after re-validating each run under its locks
-  (fingerprint must still match the preview), its publication and then its
-  run folder are moved with an atomic no-replace rename on the same
-  filesystem into `~/.copilot/copilot-s-report-quarantine/<batch>/`
-  (`runs/`, `publications/`, `manifest.json`; `0700`). The manifest records
+  (fingerprint must still match the preview), its run folder is moved with
+  an atomic no-replace rename on the same filesystem into
+  `~/.copilot/copilot-s-report-quarantine/<batch>/` (`runs/`,
+  `manifest.json`; `0700`). The manifest records
   every step durably, so a crash part-way is recoverable with `restore`.
   **No disk space is freed** by the quarantine — the data stays on disk until
   you purge that batch explicitly (submenu `4`); nothing is ever purged
   automatically.
 - **Coordination with the report producer:** cleanup and restore take the
-  quarantine's own transaction lock, then the RTK publication
-  reconciliation lock, each run's own lock and the global publication
-  capacity lock (in that order), so `finish`, the live publisher and
-  start-up reconciliation can never write into a moved run folder or
-  republish a moved run. Preview and list create no files, folders or locks.
+  quarantine's own transaction lock, then each run's own lock (in that
+  order), so `finish` and `mark-outcome` can never write into a moved run
+  folder. Preview and list create no files, folders or locks.
 - **Moved launches disappear from reports** (`copilot-s --session-report`,
-  `compare`) and from viewers of the publication until restored.
+  `compare`) until restored.
+- **Batches from earlier versions** restore and purge as before when they
+  hold only normal-mode runs (their extra, empty `publications/` folder is
+  accepted and purged with the batch). A batch whose manifest records a run
+  of an unsupported mode, or whose extra folder is not empty, is refused as
+  a whole — never partially restored or purged — and left untouched.
 
 Command-line equivalent:
 
@@ -418,10 +434,9 @@ copilot-report-cleanup.py restore --batch <batch> --yes     # restore
 
 `apply` reads the preview's `CANDIDATE` lines on stdin exactly as printed
 (`CANDIDATE<TAB><run-id><TAB><fingerprint>[<TAB>include-recent]`; no other
-format is accepted — the menu forwards them unmodified). Restore never overwrites or merges: it refuses a run whose id (or
-publication) already exists at the original place and any quarantined data
-whose fingerprint changed; a publication is restored only after its run
-folder and only while the publication folder is below its 256-file cap.
+format is accepted — the menu forwards them unmodified). Restore never overwrites or merges: it refuses a run whose id
+already exists at the original place and any quarantined data whose
+fingerprint changed.
 
 ### Permanently purging a quarantine batch (menu `x` and `r` → `4`, irreversible)
 
@@ -431,7 +446,7 @@ Quarantine (menus `c` and `r`) never frees disk space. To release it, purge
 - **Quarantined empty sessions:** menu `x) Permanently purge a
   quarantined-session batch (irreversible)` — in the session list and in the
   "No saved sessions found" menu (listed there but not in the short prompt).
-- **Quarantined run reports and private RTK data:** submenu `r` → `4`.
+- **Quarantined run reports:** submenu `r` → `4`.
 
 Each lists the batches with their purge status (read-only `purge-list`),
 lets you pick one by number (Enter cancels), then runs the helper's
@@ -456,8 +471,8 @@ you confirmed.
   batch; its manifest is valid and **fully settled** — every entry `moved`
   or `skipped`, at least one `moved` (batches still being applied or
   restored, partly restored, `failed`, `pending` or with an unfinished
-  session-list update are refused); every moved session / run folder /
-  publication is present and still matches the fingerprint recorded when it
+  session-list update are refused); every moved session / run folder is
+  present and still matches the fingerprint recorded when it
   was quarantined (the same checks `restore` uses), skipped entries left
   nothing in the batch, and nothing else is in it; every file and folder is
   plain, yours, single-link, not group/world-writable, without
@@ -1073,19 +1088,15 @@ enrolled session is resumed and stopped; the list reads only that file. If
 corrupt or truncated lines are reported (`>=N`, "log incomplete") rather
 than hidden. No per-task summary is generated.
 
-### Per-launch session reports and RTK mode (`--rtk`)
+### Per-launch session reports
 
 Every `copilot` launch made by `copilot-s` — new or resumed — gets one run
-record with a fresh random run id, in one of two modes:
-
-- **normal** (default, unchanged behavior): the baseline;
-- **RTK** (`copilot-s --rtk`, opt-in **for that one launch**, never
-  remembered): a session-local hook rewrites a small allowlist of simple
-  test/build commands to [`rtk <command>`](https://github.com/rtk-ai/rtk)
-  so their output is compacted before it reaches the model.
+record with a fresh random run id and mode `normal` (the only supported
+mode). A record of any other mode is never changed: `launch`, `finish`
+and `mark-outcome` refuse it, and `session` / `compare` skip it and report
+how many were skipped (`unsupported_run_records` in JSON).
 
 ```bash
-copilot-s --rtk                        # this launch in RTK mode (menu shows [RTK mode])
 copilot-s --session-report SESSION_ID  # read-only: every copilot-s launch of a session, by mode
 copilot-session-report.py launch --run-id RUN_ID [--format json]
 copilot-session-report.py session --session-id SESSION_ID [--format json]
@@ -1098,45 +1109,35 @@ directories `0700`, files `0600`, atomic writes): mode, state
 (`incomplete` until finalized, then `completed` / `copilot-error` /
 `interrupted`, or `report-failure`), exit code, launch/end time and wall
 clock (1 s resolution), the exact session link or `unknown` with a reason,
-versions (copilot-s, Copilot from the session's own start event, RTK),
+versions (copilot-s, Copilot from the session's own start event),
 model calls/tokens and summed model-call time from the launch's **own** OTEL
-file, an estimated cost, and in RTK mode the hook decision counts and RTK's
-numeric aggregates. It never contains prompts, commands, arguments, tool
-output or work file paths. `completed` only means Copilot exited with 0 —
-whether the *task* was done is a separate, explicit `task_outcome`
-(`unknown` until you run `mark-outcome`). Time-to-first-token is reported
-as unknown (not captured). A token field the spans did not report (e.g.
-reasoning or cache tokens) is `null` with per-field coverage, never a
-measured 0; pricing keeps the task report's rule that an absent
+file, and an estimated cost. It never contains prompts, commands,
+arguments, tool output or work file paths. `completed` only means Copilot
+exited with 0 — whether the *task* was done is a separate, explicit
+`task_outcome` (`unknown` until you run `mark-outcome`). Time-to-first-token
+is reported as unknown (not captured). A token field the spans did not
+report (e.g. reasoning or cache tokens) is `null` with per-field coverage,
+never a measured 0; pricing keeps the task report's rule that an absent
 cache/reasoning attribute costs nothing, while a missing input/output
 count leaves the call unpriced and the usage `partial`.
 
 **Exact session linking, never "the latest".** The resumed session, or the
 single new session directory the existing strict detection found, is
-cross-checked against the hook's own `session_id` (RTK mode) and the
-conversation ids in the launch's OTEL file; with no launcher candidate, a
-single conversation id in the launch's own OTEL file is used. Each launch
-now writes a unique `~/.copilot/otel/copilot-otel-<timestamp>-<run-id>.jsonl`
-(same `copilot-otel-*` pattern as before), so concurrent launches never
-share a file. Any conflict or ambiguity leaves the session `unknown`.
-Session reports group only exact run ids; earlier launches and launches
-outside `copilot-s` are not covered and are never backfilled.
+cross-checked against the conversation ids in the launch's OTEL file; with
+no launcher candidate, a single conversation id in the launch's own OTEL
+file is used. Each launch writes a unique
+`~/.copilot/otel/copilot-otel-<timestamp>-<run-id>.jsonl` (same
+`copilot-otel-*` pattern as before), so concurrent launches never share a
+file. Any conflict or ambiguity leaves the session `unknown`. Session
+reports group only exact run ids; earlier launches and launches outside
+`copilot-s` are not covered and are never backfilled.
 
-**Cost and savings are estimates.** Calls are priced once, at the end of
-the launch, with the same validated official GitHub per-token snapshot the
-task report uses (cache only, no network), frozen with its snapshot id and
-fetch date, and never repriced. Unpriceable calls make the figure
-`partial`, never $0. In RTK mode, the approximate value of the tokens RTK
-avoided is RTK's own token estimate × the official input rate of this
-run's priced calls — counted **once** as fresh input (cached or repeated
-context is not accounted); several models give a min–max range, an
-unknown rate gives `unknown`, and if some of the run's calls used a model
-without a known rate the value is marked `partial` and names those models
-(the range then covers only the priced models). If RTK made output *larger*, that growth is
-shown, never turned into a saving. `$0.00` appears only for a true zero;
-tiny positive values show as `<$0.01`. None of this is a bill or a credit
-deduction, and normal-vs-RTK comparisons are observational (different
-tasks and prompts), not causal.
+**Cost is an estimate.** Calls are priced once, at the end of the launch,
+with the same validated official GitHub per-token snapshot the task report
+uses (cache only, no network), frozen with its snapshot id and fetch date,
+and never repriced. Unpriceable calls make the figure `partial`, never $0.
+`$0.00` appears only for a true zero; tiny positive values show as
+`<$0.01`. None of this is a bill or a credit deduction.
 
 Copilot's own end-of-session summary is also requested with
 `--usage-output-file` into the run's private folder (only numeric fields
@@ -1144,242 +1145,10 @@ are read; it is shown separately and never added to the OTEL figures;
 invalid values such as NaN, negative or overlong numbers are discarded and
 listed, making it `partial`, or `unavailable` if nothing valid remains). If
 you pass your own `--usage-output-file`, `copilot-s` leaves it alone and
-records the native summary as unavailable.
-
-#### RTK mode details
-
-- **Exactly RTK 1.2.0** (official release; verified end to end with Copilot
-  CLI 1.0.114). Other versions are refused rather than assumed compatible.
-- **Refuses to launch** (nothing is started, and the offending paths are
-  listed) if RTK user configuration could change results: `config.toml`,
-  `filters.toml` or the trust store `trusted_filters.json` in RTK's user
-  directories (`~/Library/Application Support/rtk` on macOS,
-  `$XDG_CONFIG_HOME|~/.config` and `$XDG_DATA_HOME|~/.local/share` `/rtk`
-  on Linux, `%APPDATA%`/`%LOCALAPPDATA%` `\rtk` on Windows), or any Copilot
-  hook configuration that already runs `rtk hook` (project
-  `.github/hooks/*.json`, `.github/copilot/settings*.json` and
-  `.claude/settings*.json` of every directory the session may run in or
-  add — both its path as given and its real path, and their git roots —
-  `~/.copilot` settings and user hooks, and every file of every installed plugin — inline `plugin.json`
-  hooks and custom hook paths included) — or any such candidate that cannot
-  be verified (a symlink, which is never followed, a non-regular,
-  unreadable or over-1 MiB file, a missing project directory, or an
-  installed-plugins tree too large or too deep to scan).
-  The session directories checked are the launch directory plus, for a
-  menu resume or `--resume=ID`/`--session-id ID` of an existing session,
-  its recorded directory, an explicit `-C DIR`, and every `--add-dir`
-  (relative ones resolved against the `-C` target or launch directory of a
-  new session). If copilot-s cannot tell where the session will run or
-  what it adds (`--worktree`, `--connect`, `--continue`, `--resume` without
-  an id, a resumed session with no readable recorded directory, or a
-  relative `--add-dir` with a resumed/selected session), RTK mode refuses
-  rather than guess, and a normal-mode run notes that it may not be an
-  RTK-free baseline. Symlinked `.github`, `.github/copilot` or `.claude`
-  directories in those roots are refused too (never followed). A project `.rtk/` folder
-  is accepted: without a trust store its filters/pipelines are never
-  loaded. Static checks run before the menu (for the launch directory);
-  right before launch they run again for the session's actual directories,
-  together with a smoke test of the real `rtk hook copilot`. `copilot-s`
-  never edits RTK or Copilot configuration and never runs `rtk init`.
-- **Isolation.** All inherited `RTK_*` variables are cleared for the launch;
-  `RTK_DB_PATH`, `RTK_TEE_DIR`, `RTK_RECALL_DB` and `RTK_CONFIG_DIR` point
-  into the run's private `raw/rtk/` folder (an empty pipeline directory, so
-  no user pipelines or LLM delegation tasks), telemetry is disabled, no
-  proxy is started and `HOME` is unchanged. Statistics come only from
-  `rtk gain --format json` on that private database — never the global one
-  and never a before/after diff.
-- **Allowlist.** Only one plain command with plain arguments is eligible:
-  `cargo test|build|check`, `go test|build`, `make test|check|build`,
-  `mvn test|compile`, `dotnet build`, `playwright test`, `bun test`,
-  `npm|pnpm run test|build`, `pytest`, `jest`, `tsc`, `ctest`, `phpunit`,
-  `rspec`. Anything with pipes, `;`/`&&`, redirects, quotes, `$`, globs,
-  environment assignments or a path as the program — and review or
-  exact-output tools such as `git`, `diff`, `grep`, `cat` — runs unchanged.
-  A rewrite is accepted only if RTK answers exactly `rtk <original command>`.
-- **Permissions unchanged.** The hook never approves anything; Copilot
-  checks the rewritten `rtk ...` command against your normal rules, so an
-  allowlist like `shell(git:*)`/`shell(cargo:*)` may now prompt (or deny in
-  `-p` mode). `copilot-s` deliberately does not add `shell(rtk:*)`, which
-  would also allow `rtk run`/`rtk bypass`.
-- **Fails closed.** If RTK disappears, errors, answers in an unexpected
-  shape or asserts its own permission decision (allow or deny) during the
-  session, an allowlisted command is **denied** with a clear message (never
-  run unfiltered, never approved); exit and relaunch without `--rtk`.
-- **Your own `--plugin-dir` plugins** are passed through unchanged and are
-  never modified, but in RTK mode each one is inspected read-only first:
-  the launch is refused if any file in it mentions `rtk hook`, or if it
-  cannot be fully verified (missing, symlinked or non-regular entries,
-  files over 1 MiB, unreadable or too large/deep trees, the copilot-s RTK
-  plugin itself, or a relative path combined with `-C`, `--worktree` or a
-  resumed/selected session — use an absolute path).
-- **RTK's raw data stays private and is disclosed.** RTK's history
-  database stores raw command lines and project paths, and tee/recall keep
-  raw output; they live only in the run's `raw/` folder (with Copilot's
-  usage file), are never copied into reports, and are **never deleted
-  automatically** — remove old `~/.copilot/session-reports/runs/*` folders
-  yourself when you no longer need them.
-- If `copilot-s` itself is killed while Copilot runs, the record stays
-  `incomplete` (no outcome is invented).
-
-#### Automatic RTK publication for external viewers
-
-`copilot-s --rtk` keeps RTK statistics in each launch's **private** database,
-so tools that read RTK's default/global history (such as the optional global
-RTK card in the [Agentic Watcher](https://github.com/a-wf/agentic-watcher)
-macOS app) never see them. copilot-s therefore publishes a small numeric
-file per RTK launch **automatically** — there is no export command to run.
-The optional copilot-s per-launch card in Agentic Watcher reads these files
-on its own (off by default in its Settings; once enabled it stays current).
-This project is public at <https://github.com/a-wf/copilot-workbench>.
-
-- **Location:** `~/.copilot/copilot-s-rtk-export/v1/runs/<run-id>.json`,
-  one file per launch (parallel, resumed and multi-launch sessions each keep
-  their own run id and file; nothing overwrites another launch). New
-  folders are created `0700`, files are written `0600` atomically (temp
-  file + `os.replace`) after exact-contract validation (at most 16 KiB per
-  file). A symlinked, foreign-owned or group/world-writable `~/.copilot` or
-  publication folder, or an existing publication that is not a private
-  regular single-link file, is refused and never repaired. The `--rtk`
-  launch itself is never affected by a publication failure. The retired
-  manual `~/.copilot/copilot-s-rtk-export/v1.json` is ignored.
-- **While a launch runs:** right before Copilot starts, copilot-s starts
-  that launch's own background publisher (`copilot-session-report.py
-  rtk-publisher`, internal — not a user command, never a daemon). It first
-  publishes after ~2 s, then about **every 30 s**, runs at most one
-  `rtk gain --format json` at a time (RTK calls never overlap) with the RTK
-  binary recorded at launch (re-validated, never looked up on `PATH`:
-  absolute real path, regular executable owned by you or root, not
-  group/world-writable, no setuid/setgid, supported version), against that
-  launch's private database only (inherited `RTK_*` variables removed),
-  with a 15 s timeout and 1 MiB of stdout read incrementally. RTK may create
-  or modify that private database. If RTK has recorded nothing yet the file
-  says so (`none-recorded`); if a measurement fails, the previous file is
-  left untouched — its `published_at` is not refreshed, so viewers see it
-  age (Agentic Watcher stops counting it after 2 minutes) — and nothing
-  fresher is invented. The publisher leads its own process group, ignores
-  Ctrl-C meant for Copilot, checks every second that its parent is still
-  this launcher (`getppid`, robust to PID reuse) and exits on SIGTERM/SIGHUP;
-  a running `rtk gain` is cancelled and reaped. Right after Copilot exits —
-  and always before the run is finalized — copilot-s stops it (SIGTERM to
-  its group, up to 5 s, then SIGKILL) and reaps it, so no late active
-  result can replace the final figures; each write is also re-checked under
-  the run lock against the record's finalization.
-- **When a launch finalizes:** `finish` publishes the statistics it stored
-  at finalization (RTK is not run again) while still holding the run lock,
-  replacing the active file. A failure there never changes the run record,
-  report or exit status; it is retried by the next reconciliation.
-- **Historical and missed launches (reconciliation):** every copilot-s
-  launch with a session report (any mode) runs one bounded, resumable
-  reconciliation slice before Copilot starts: at most 256 run folders probed
-  (metadata only) in run-id order after a small persisted cursor
-  (`v1/reconcile-cursor`, wrapping around), at most 32 records loaded, a
-  ~1 s time budget (checked between runs), skipped when another slice holds
-  its non-waiting lock. Finalized
-  RTK-mode runs finalized within the last **14 days** are (re)published from
-  their stored records when the publication is missing or older than the
-  record/hook log (no RTK is ever run for this); backfill never evicts and
-  adds new files only below 128. **Capacity:** at most 256 files; when a
-  running launch's publisher or `finish` needs a new file at the cap, the
-  oldest *finalized* publications (by `finalized_at`; only files that pass
-  the full publication contract) are evicted from this sanitized cache to
-  make room — run records and reports are untouched. Active publications
-  are never evicted: if all 256 are active, the new write fails closed.
-  All writes are serialized by a capacity lock (`v1/.capacity.lock`).
-  Publications
-  not rewritten for 14 days, whose record is no longer a publishable
-  RTK-mode run, or (default reports root only) whose run folder was deleted
-  are withdrawn; stale temp files older than 1 h are removed. Nothing is
-  published for normal-mode or never-launched (failed preflight) runs, and
-  folders are created only once an RTK-mode run exists.
-- **Upgrading:** launches already running from an older copilot-s have no
-  publisher; reopen or resume them through the updated launcher for live
-  updates. Their final figures are published automatically once finalized
-  (at the latest by reconciliation at a later launch).
-- **Contents (numbers and labels only):** schema `copilot-s.rtk-launch`
-  version 1, producer and helper version, `published_at` (last successful
-  write), and for the launch: run id, mode `rtk`,
-  `record_state` (`finalized` / `active-unfinalized`), launch kind, creation
-  and finalization times, the session link and its proof, and RTK's
-  availability (`available` / `none-recorded` / `unavailable`), measurement
-  kind (`measured-while-active` / `stored-at-finalization`) and
-  `measured_at` (distinct from `published_at`) plus, only when
-  available, `total_commands`, `total_input`, `total_output`, `total_saved`
-  (signed: may be negative when RTK made output larger), `total_time_ms`,
-  `avg_time_ms`, `oversized_excluded` and `avg_savings_pct` (finite, may be
-  negative, or `null`). Missing data is `unavailable`, never 0. Never
-  included: commands, prompts, output, file or private-folder paths, error
-  text, costs or billing data. Run records, reports and accounting are
-  never changed.
-- **Session link (publication only, stricter than the run record's link):**
-  evaluated from this run's own explicit evidence only, and
-  confirmed solely by: `launcher-selected-resume` — the launcher recorded a
-  resume of exactly that session, and no session id in the run's own hook
-  log and no conversation id in its own per-run OTEL file names another
-  session — or `single-conversation-id-in-own-otel-file` — a new launch
-  whose own OTEL file names exactly one conversation id, with every hook
-  session id equal to it. Directory discovery (the run record's
-  `unique-new-session-dir` basis), times, cwd and "the latest" never yield
-  a link. While a run is **not finalized yet**, its publisher reads its own
-  per-run OTEL file and hook log incrementally (only what was appended since
-  the previous cycle; only complete lines — an unterminated last line that
-  is still being written is read once complete). A **finalized** run (whose
-  record no longer holds the OTEL path) is linked only if its stored link is
-  confirmed with exactly one of the two proofs above and its stored
-  evidence agrees: strict, valid counters showing at most one hook session
-  id and one conversation id and no ignored other id; OTEL diagnostics with
-  no malformed line, no chat span without or with another conversation id,
-  and exactly one conversation id when chat spans exist (a new launch needs
-  a present OTEL file with that one id; an explicit resume may have no OTEL
-  file); a stored hook summary without malformed lines; and a fresh secure
-  scan of the hook log that names that session as many times as stored and
-  no other. Missing, boolean or invalid counters are never read as 0.
-  Conflicting or several ids, a malformed or overlong record, an
-  over-64 MiB, replaced, truncated or removed evidence file, a symlinked,
-  hard-linked, foreign-owned or group/world-writable evidence file, or a
-  hook record without a session id make the link `unknown` (an ambiguity is
-  never resolved in favour of another candidate); a previously confirmed
-  link that becomes unknown is withdrawn by republishing the launch as
-  `unknown`. The evidence files are read
-  with a publication-specific bounded reader: opened relative to their parent
-  directories without following symlinks, then checked on the open
-  descriptor (regular, single link, owned by you, not group/world-writable;
-  never repaired). For finalized runs, the original OTEL file cannot be
-  revalidated because its path is no longer stored: that part of the proof
-  trusts the canonical diagnostics saved at finalization, whose original
-  scan did not enforce these publication-specific ownership/mode/size
-  checks. The fresh hook scan still enforces them. **Known limitation:** a
-  new (non-resume) launch whose canonical record stores
-  `unique-new-session-dir` as its basis (the usual case when the launcher
-  detects the new session directory) is published as `unknown` once
-  finalized, even if its active publications were linked through its own
-  OTEL file. The run record's own link and reports are unchanged. A
-  link says that **this launch** used RTK
-  mode in that session — not that the whole session, other launches of it,
-  or its sub-agents did, and not that any process is still running: the
-  publication carries no sub-agent → launch proof.
-  Several launches (RTK or not, parallel or resumed) can belong to one
-  session; each keeps its own run id and file, and figures are never summed
-  into a session or global total.
-
-```json
-{
-  "schema": "copilot-s.rtk-launch",
-  "schema_version": 1,
-  "producer": {"name": "copilot-session-report.py", "helper_version": "1.0.0", "supported_rtk_version": "1.2.0"},
-  "published_at": "2026-01-02T09:40:01Z",
-  "run": {
-    "run_id": "11111111-2222-4333-8444-555555555555",
-    "mode": "rtk", "record_state": "finalized", "launch_kind": "resume",
-    "created_at": "2026-01-02T09:00:00Z", "finalized_at": "2026-01-02T09:40:00Z",
-    "session": {"link": "confirmed", "id": "synthetic-session-id", "proof": "launcher-selected-resume",
-                "corroborated_by": ["rtk-hook"]},
-    "rtk": {"availability": "available", "measurement": "stored-at-finalization",
-            "measured_at": "2026-01-02T09:40:00Z",
-            "stats": {"total_commands": 4, "total_input": 12000, "total_output": 3000, "total_saved": 9000,
-                      "total_time_ms": 900, "avg_time_ms": 225, "oversized_excluded": 0, "avg_savings_pct": 75.0}}
-  }
-}
-```
+records the native summary as unavailable. The private `raw/` folder is
+**never deleted automatically**; use menu `r` (recoverable) to clean old
+runs. If `copilot-s` itself is killed while Copilot runs, the record stays
+`incomplete` (no outcome is invented).
 
 ## Task usage reporting
 
@@ -1930,7 +1699,6 @@ Verify the pipeline is loaded:
 | Session report helper path | `COPILOT_SESSION_REPORT_HELPER` env var | sibling of `copilot-s`, else `~/.local/bin/copilot-session-report.py` |
 | Run-report cleanup helper path (menu `r`) | `COPILOT_REPORT_CLEANUP_HELPER` env var | sibling of `copilot-s`, else `~/.local/bin/copilot-report-cleanup.py`; quarantine is fixed at `~/.copilot/copilot-s-report-quarantine` (never purged automatically; explicit one-batch purge via submenu `4`) |
 | Permanent quarantine purge (menus `x`, `r` → `4`) | `copilot_quarantine_purge.py`, installed next to the cleanup helpers and loaded from their real directory; journals in `<quarantine>/.purge/` | never automatic; one batch per run, exact phrase typed on the terminal |
-| RTK hook plugin directory (`--rtk`) | `COPILOT_S_RTK_PLUGIN_DIR` env var (absolute path) | `copilot-s-rtk-plugin/` next to `copilot-s` |
 
 ## Security & privacy
 
@@ -1950,8 +1718,7 @@ Verify the pipeline is loaded:
   only (ids, versions, states, times, counts, token totals, estimated
   costs). Each run's private `raw/` folder (`0700`) holds data owned
   by other tools: Copilot's usage summary file (may list modified file
-  paths) and, in RTK mode, RTK's own history database (raw command lines,
-  project paths) and tee/recall output. It is never copied into reports,
+  paths). It is never copied into reports,
   never sent anywhere, and never deleted automatically.
   Menu `r` can move finalized run reports with that raw data into a private
   recoverable quarantine (`~/.copilot/copilot-s-report-quarantine`, `0700`)
@@ -1975,7 +1742,8 @@ Uninstalling never touches usage reports, task/session ingest state,
 your pricing configs/cache, Copilot session state, quarantined sessions
 (`~/.copilot-s-quarantine`) or quarantined run reports
 (`~/.copilot/copilot-s-report-quarantine`), including their `.purge/`
-journals — only the symlinks/copies this toolkit created. Uninstalling never
+journals, or the install-time backups — only what it can positively
+identify as this toolkit's current install. Uninstalling never
 purges a quarantine: purge the batches you no longer need (menu `x` /
 `r` → `4`) **before** uninstalling, since the purge engine
 `copilot_quarantine_purge.py` is removed with the tools.
@@ -1984,6 +1752,63 @@ refresh wrote (`/subagents` values in `~/.copilot/settings.json`, the
 generated `~/.copilot/instructions/copilot-toolkit-model-routing.instructions.md`);
 run `copilot-model-refresh.py reset --yes` first to remove the tool's own
 overrides. Updating keeps all of that state and your pins.
+
+**What uninstall removes, and how it recovers** (`scripts/uninstall.sh`
+runs `scripts/toolkit_uninstall.py`; python3 is required):
+
+- It removes a path from the install manifest only if it is one of the
+  toolkit's *current* managed files (the commands/libraries in their
+  prefix, `~/.copilot/copilot-instructions.md`, `agent-routing.yaml`,
+  `model-role-catalog.json`, and this checkout's agents in
+  `~/.copilot/agents`) **and** it is still exactly what the installer put
+  there: a symlink to this checkout's file, or a copy identical to it, with
+  the same identity (inode and times) it had when the uninstall started.
+  Paths are opened without following symlinks; each file is renamed to a
+  random name in its folder and checked again before it is deleted — if
+  something else was moved, it is put back (or kept and reported).
+  Everything else the manifest lists — unknown, retired or older-version
+  paths (including files of features that no longer exist), modified
+  copies, symlinks elsewhere, anything behind a symlinked folder — is left
+  in place, reported, and stays listed in the manifest.
+- Before changing anything it writes a journal
+  (`~/.copilot-cli-toolkit/uninstall-journal.json`). If it is interrupted
+  or a restore fails, run `scripts/uninstall.sh` again: it resumes, never
+  removes or overwrites anything it already removed or restored, and leaves
+  alone a new file at a removed path even if it is identical (exit 1 while
+  work remains). The journal must still match the install manifest, this
+  checkout and `backup-manifest.txt`, otherwise nothing is done. Install
+  and uninstall share one lock, re-checked before every change;
+  `scripts/install.sh` also refuses to run while the journal exists.
+- `--restore-backups` moves each removed path's most recent install-time
+  backup itself back into place (an atomic rename that never replaces
+  anything; nothing is copied or written), so your original file returns
+  with its content, permissions and times — and the backup is consumed (no
+  longer under `backups/`; its line in `backup-manifest.txt` stays as
+  history). It is moved only into an **empty** destination on the **same
+  filesystem**: if anything is already there (including a dangling
+  symlink), or the backup is on another filesystem, missing, changed since
+  the uninstall recorded it, a folder or special file, or not where the
+  installer stores backups, nothing is moved, the backup is kept and you
+  restore it by hand. If a restore is interrupted, the next run checks
+  whether the recorded backup already arrived; anything unexpected is
+  moved back or reported, never deleted.
+- `--dry-run` only reads and prints; it writes nothing (not even the
+  journal).
+- **Known limits:** another process running as you could, in theory,
+  replace a file in the instant between uninstall's last check and its
+  delete (it would then be deleted), or replace the lock file so that a
+  second install/uninstall runs alongside for one step. Avoid running other
+  tools on these paths while installing or uninstalling.
+
+The installer replaces only its own previous files (never recursively),
+moves a pre-existing file of yours to its own new folder under
+`~/.copilot-cli-toolkit/backups/` (an earlier backup is never
+overwritten), and creates new files without overwriting anything that
+appears meanwhile (the install stops instead). If an install stops while
+writing a copy, the next run stops, changes nothing and tells you which
+path to check (recorded in `~/.copilot-cli-toolkit/install-pending.json`):
+remove the incomplete copy yourself (or the record, if the file there is
+yours), then re-run.
 
 ## Roadmap
 

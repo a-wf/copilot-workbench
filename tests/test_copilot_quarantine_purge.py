@@ -1,4 +1,4 @@
-"""Permanent purge contracts; owned scratch HOME, synthetic producers, no RTK.
+"""Permanent purge contracts; owned scratch HOME and synthetic producers.
 
 The shared cases run against both real cleanup adapters. Only the explicitly
 named system-lsof/PTTY cases leave activity/terminal seams unpatched. Every
@@ -98,7 +98,7 @@ class PurgeContracts:
                 origins = [source]
         else:
             rec = self.create(index)
-            source, publication = self.path(rec["run_id"]), self.target(rec)
+            source = self.path(rec["run_id"])
             if sparse:
                 path = source / "raw/sparse-fixture.bin"
                 with path.open("wb") as stream:
@@ -110,8 +110,7 @@ class PurgeContracts:
             manifest, = set(self.quarantine.glob("*/manifest.json")) - previous
             sid = rec["run_id"]
             payload = manifest.parent / "runs" / sid
-            origins = [source, publication]
-            self.assertTrue((manifest.parent / "publications" / publication.name).is_file())
+            origins = [source]
         fixture = types.SimpleNamespace(
             batch=manifest.parent, manifest=manifest, payload=payload, origins=origins, id=sid)
         self.assert_origins_empty(fixture)
@@ -126,12 +125,11 @@ class PurgeContracts:
         else:
             self.assertEqual([p for p in fixture.origins[0].parent.iterdir()
                               if not p.name.startswith(".")], [])
-            self.assertEqual(list(self.publications.glob("*.json")), [])
 
     def origins_snapshot(self, fixture):
         if self.kind == "sessions":
             return snapshot(self.state), snapshot(self.registry)
-        return snapshot(fixture.origins[0].parent), snapshot(self.publications)
+        return snapshot(fixture.origins[0].parent)
 
     def journal(self, fixture):
         return self.quarantine / ".purge" / (fixture.batch.name + ".json")
@@ -193,10 +191,6 @@ class PurgeContracts:
         self.assertIn("about %s allocated on disk" % self.engine.human_bytes(allocated), result.stdout)
         self.assertIn("st_blocks x 512", result.stdout)
         self.assertIn("APFS", result.stdout)
-        if self.kind == "reports":
-            # Seek-written files need not be sparse on this host filesystem.
-            # The exact observed st_blocks * 512 estimate above is the contract.
-            self.assertIn("+publication", result.stdout)
         self.assertEqual(snapshot(self.home), before)
         legacy = self.command("list")
         self.ok(legacy)
@@ -438,11 +432,6 @@ class PurgeContracts:
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(snapshot(self.home), before)
                 extra.rmdir()
-        if self.kind == "reports":
-            pub = fixture.batch / "publications" / (skipped["id"] + ".json")
-            pub.write_text("UNRECORDED")
-            self.assertEqual(self.preview_purge(fixture).returncode, 1)
-
     def test_symlink_hardlink_fifo_and_unsafe_modes_refuse_without_outside_open(self):
         fixture = self.make_batch()
         outside = self.home / "outside-synthetic"
@@ -771,16 +760,16 @@ class PurgeContracts:
             pending_name = "checkpoints" if directory else "workspace.yaml"
             origins = [source]
         else:
-            # No publication: the first payload unlink is the run's .lock.
+            # The first payload unlink is the run's .lock.
             # raw/ still holds private data; run.json sorts after it.
-            rec = self.create(0, mode="normal")
+            rec = self.create()
             sid, source = rec["run_id"], self.path(rec["run_id"])
             _, lines = self.preview()
             self.assertEqual(len(lines), 1)
             self.ok(self.apply_lines(lines))
             container, first_name = "runs", ".lock"
             pending_name = "raw" if directory else "run.json"
-            origins = [source, self.target(rec)]
+            origins = [source]
         manifest, = set(self.quarantine.glob("*/manifest.json")) - previous
         fixture = types.SimpleNamespace(
             batch=manifest.parent, manifest=manifest,
@@ -791,7 +780,7 @@ class PurgeContracts:
             live_id, _ = self.session(3, fields={"user_named": "true"})
             self.registry.write_text(self.row(live_id, name="Kept live"))
         else:
-            self.create(2, mode="normal")
+            self.create(2)
         neighbor_before = snapshot(neighbor.batch)
         live_before = self.origins_snapshot(fixture)
         first = fixture.payload / first_name
@@ -889,7 +878,42 @@ class TestSessionPurge(PurgeContracts, sessions.CleanupHomeTestCase):
 class TestReportPurge(PurgeContracts, reports.CleanupHome):
     kind = "reports"
 
-    def test_purge_never_acquires_live_report_or_publication_locks(self):
+    def test_legacy_normal_only_v1_batch_can_be_purged(self):
+        fixture = self.make_batch()
+        self.set_historical_layout(fixture.batch, json.loads(fixture.manifest.read_bytes()))
+        before = snapshot(self.home)
+        digest = self.digest(fixture)
+        self.assertEqual(snapshot(self.home), before)
+        result, confirm = self.apply_purge(fixture, digest=digest)
+        self.ok(result)
+        confirm.assert_called_once()
+        self.assertFalse(fixture.batch.exists())
+        self.assert_origins_empty(fixture)
+
+    def test_unsupported_v1_batches_refuse_restore_and_purge_atomically(self):
+        for index, scenario in enumerate(("mixed", "non-null fingerprint", "legacy move state",
+                                          "nonempty auxiliary folder", "symlink auxiliary folder")):
+            with self.subTest(scenario=scenario):
+                records = [self.create(2 * index), self.create(2 * index + 1)]
+                previous = set(self.quarantine.glob("*/manifest.json"))
+                _, lines = self.preview()
+                self.assertEqual(len(lines), 2)
+                self.ok(self.apply_lines(lines))
+                path, = set(self.quarantine.glob("*/manifest.json")) - previous
+                self.make_batch_unsupported(path.parent, json.loads(path.read_bytes()), scenario)
+                fixture = types.SimpleNamespace(batch=path.parent)
+                for record in records:
+                    self.assertTrue((fixture.batch / "runs" / record["run_id"]).exists())
+                before = snapshot(self.home)
+                for result in (self.command("restore", "--batch", fixture.batch.name),
+                               self.restore(fixture), self.preview_purge(fixture)):
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                result, confirm = self.apply_purge(fixture)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                confirm.assert_not_called()
+                self.assertEqual(snapshot(self.home), before)
+
+    def test_purge_never_acquires_live_report_locks(self):
         fixture = self.make_batch()
         before = self.origins_snapshot(fixture)
         real_acquire = self.helper.acquire_global_lock
@@ -1053,6 +1077,8 @@ class TestPurgeMenus(menus.BaseHomeTestCase):
 
 
 class TestPurgeDistribution(menus.BaseHomeTestCase):
+    physical_home = True
+
     def test_copy_and_symlink_ship_engine_and_uninstall_preserves_both_journals(self):
         home = Path(self.home)
         roots = [home / ".copilot-s-quarantine", home / ".copilot/copilot-s-report-quarantine"]

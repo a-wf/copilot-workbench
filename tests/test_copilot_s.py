@@ -36,6 +36,7 @@ import tempfile
 import time
 import termios
 import unittest
+from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -73,9 +74,13 @@ def without_generated_usage_file(case, args, home):
 
 
 class BaseHomeTestCase(unittest.TestCase):
+    physical_home = False
+
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="copilot-s-test-home-")
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        if self.physical_home:
+            self.home = os.path.realpath(self.home)
         environment = mock.patch.dict(os.environ, self.env(), clear=True)
         environment.start()
         self.addCleanup(environment.stop)
@@ -113,6 +118,13 @@ class TestHelpAndVersionAreSafe(BaseHomeTestCase):
         result = run([COPILOT_S, "-h"], env=self.env(), stdin=subprocess.DEVNULL)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Usage:", result.stdout)
+
+    def test_help_distinguishes_list_location_from_working_directory_and_cleanup_scope(self):
+        result = run([COPILOT_S, "--help"], env=self.env(), stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("list location for a session (menu `m`)", result.stdout)
+        self.assertIn("the working directory, history, and cleanup scope do not", result.stdout)
+        self.assertIn("by recorded working directory", result.stdout)
 
     def test_help_takes_priority_over_other_flags(self):
         # --help anywhere in argv must win, even combined with other flags.
@@ -294,6 +306,8 @@ class TestHelperResolution(BaseHomeTestCase):
 
 
 class TestCleanupHelperDistribution(BaseHomeTestCase):
+    # Successful uninstall requires a HOME without symlinked ancestors.
+    physical_home = True
     _resolved_helper_path = TestHelperResolution._resolved_helper_path
 
     def test_cleanup_helper_install_modes_and_uninstall_preserve_quarantine(self):
@@ -571,6 +585,7 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
         "Context: 73.2% (732/1,000 tokens) last observed before compaction "
         "· Compactions: 2 successful"
     )
+    EMPTY_LOCAL_PROMPT = "Show all sessions [a]"
 
     def setUp(self):
         BaseHomeTestCase.setUp(self)
@@ -699,7 +714,8 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
         return self.env(additions)
 
     def _run_tty(
-        self, env, actions=(), timeout=20, copilot_s_args=(), input_burst=None
+        self, env, actions=(), timeout=20, copilot_s_args=(), input_burst=None,
+        *, cwd=None,
     ):
         """Run the real script with a controlling terminal and answer prompts
         only when they appear, so flush_stdin cannot consume later answers.
@@ -708,6 +724,9 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
         multiple lines pasted together while the first prompt is displayed.
         An action response may be a callable returning text, for changes
         synchronized with a real prompt (such as acquiring a test flock).
+        Each action consumes its prompt marker, so a repeated action waits
+        for the next menu rather than matching the one already answered.
+        Set ``cwd`` to exercise a different directory or logical PWD.
 
         These existing session-launch tests acknowledge the new empty-list
         menu once, separately from their legacy name/save action counts.
@@ -716,7 +735,9 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
         """
         pid, master = pty.fork()
         if pid == 0:
-            os.chdir(self.cwd)
+            os.chdir(cwd if cwd is not None else self.cwd)
+            if cwd is not None:
+                env = {**env, "PWD": cwd}
             os.execve(
                 "/bin/bash",
                 ["/bin/bash", COPILOT_S, *copilot_s_args],
@@ -725,6 +746,7 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
         output = bytearray()
         actions = list(actions)
         action_index = 0
+        action_offset = 0
         input_burst_sent = False
         empty_menu_acknowledged = False
         status = None
@@ -767,8 +789,11 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
                         input_burst_sent = True
                     while action_index < len(actions):
                         marker, response = actions[action_index]
-                        if marker.encode() not in output:
+                        marker = marker.encode()
+                        match = output.find(marker, action_offset)
+                        if match < 0:
                             break
+                        action_offset = match + len(marker)
                         if callable(response):
                             response = response()
                         os.write(master, response.encode())
@@ -840,6 +865,382 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
     def _session_rows(self):
         with open(self.sessions_file, encoding="utf-8") as f:
             return [line.rstrip("\n").split("|") for line in f if line.strip()]
+
+    def _checked_tty(self, actions, *, env=None, cwd=None, args=()):
+        status, output, answered = self._run_tty(
+            env if env is not None else self._env(), actions=actions,
+            cwd=cwd, copilot_s_args=args,
+        )
+        self.assertEqual(status, 0, output)
+        self.assertEqual(answered, len(actions), output)
+        return output
+
+    def _reclassify_actions(self, destination, *, confirm="yes\n", quit_prompt="Select session to resume"):
+        return [
+            ("Select session to resume", "m\n"),
+            ("Session number", "1\n"),
+            ("Destination directory", os.fspath(destination) + "\n"),
+            ("Type yes to confirm", confirm),
+            (quit_prompt, "q\n"),
+        ]
+
+    def test_reclassification_changes_only_one_list_row_and_filters_exactly(self):
+        destination = Path(self.cwd, "list destination with spaces")
+        child = destination / "nested"
+        child.mkdir(parents=True)
+        selected = Path(self._session("move-me", name="Original title"))
+        workspace = selected / "workspace.yaml"
+        history = selected / "events.jsonl"
+        history.write_bytes(b'{"type":"user.message","data":{"content":"Keep this history"}}\n')
+        original_workspace = workspace.read_bytes()
+        original_history = history.read_bytes()
+        self._session("move-me-too", name="Source neighbor")
+        self._session("destination-neighbor", name="Destination neighbor", cwd=str(destination))
+        self._session("child-neighbor", name="Nested neighbor", cwd=str(child))
+        index = Path(self.sessions_file)
+        target_prefix = b"move-me|Selected wrapper alias|2026-10-12T10:00:00Z|"
+        source_row = target_prefix + os.fsencode(self.cwd)
+        other_rows = (
+            f"move-me-too|Source neighbor|2026-10-13T10:00:00Z|{self.cwd}\n\n"
+            f"destination-neighbor|Destination neighbor|2026-10-13T10:00:00Z|{destination}\n"
+            f"child-neighbor|Nested neighbor|2026-10-13T10:00:00Z|{child}"
+        ).encode()
+        index.write_bytes(source_row + b"\n" + other_rows)
+
+        output = self._checked_tty(self._reclassify_actions(destination.name + "/."))
+        self.assertIn(f"Previous list location: {self.cwd}", output)
+        self.assertIn(f"New list location:      {destination}", output)
+        self.assertIn("Only the copilot-s list changes", output)
+        self.assertIn("working directory, files, history, and cleanup scope stay", output)
+        redisplay = output.split(f"Session now appears in the copilot-s list for {destination}", 1)[1]
+        self.assertNotIn("Selected wrapper alias", redisplay)
+        self.assertIn("Source neighbor", redisplay)
+        self.assertEqual(index.read_bytes(), target_prefix + os.fsencode(destination) + b"\n" + other_rows)
+
+        quit_menu = [("Select session to resume", "q\n")]
+        for cwd, visible, selected_visible in (
+            (self.cwd, "Source neighbor", False),
+            (str(destination), "Destination neighbor", True),
+            (str(child), "Nested neighbor", False),
+        ):
+            with self.subTest(cwd=cwd):
+                output = self._checked_tty(quit_menu, cwd=cwd)
+                self.assertIn(visible, output)
+                self.assertEqual("Selected wrapper alias" in output, selected_visible, output)
+                self.assertNotIn("All Sessions", output)
+
+        output = self._checked_tty(self._reclassify_actions(self.cwd), args=["--all"])
+        self.assertIn("All Sessions", output)
+        self.assertIn("Destination neighbor", output)
+        self.assertIn(f"Session now appears in the copilot-s list for {self.cwd}", output)
+        self.assertEqual(index.read_bytes(), source_row + b"\n" + other_rows)
+        self.assertEqual(workspace.read_bytes(), original_workspace)
+        self.assertEqual(history.read_bytes(), original_history)
+        self.assertEqual(set(selected.iterdir()), {workspace, history})
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_reclassification_expands_home_and_keeps_logical_path_literal(self):
+        self._session("list-move", name="Move through a link")
+        destination = Path(self.home, "physical project")
+        destination.mkdir()
+        alias = Path(self.home, r"linked project\tools")
+        alias.symlink_to(destination, target_is_directory=True)
+        self._session("physical-neighbor", name="Physical neighbor", cwd=str(destination.resolve()))
+
+        output = self._checked_tty(
+            self._reclassify_actions(f"~/{alias.name}", quit_prompt=self.EMPTY_LOCAL_PROMPT),
+        )
+        self.assertIn("Still in local view", output)
+        self.assertNotIn("All Sessions", output)
+        self.assertNotIn("Physical neighbor", output)
+        self.assertIn(f"Session now appears in the copilot-s list for {alias}", output)
+        self.assertIn(f"~/{alias.name}", output)
+        self.assertEqual(self._session_rows()[0][3], str(alias))
+        quit_menu = [("Select session to resume", "q\n")]
+        output = self._checked_tty(quit_menu, cwd=str(alias))
+        self.assertIn("Move through a link", output)
+        self.assertNotIn("All Sessions", output)
+        self.assertNotIn("Physical neighbor", output)
+        output = self._checked_tty(quit_menu, cwd=str(destination.resolve()))
+        self.assertIn("Physical neighbor", output)
+        self.assertNotIn("Move through a link", output)
+
+        self._checked_tty(
+            self._reclassify_actions("~", quit_prompt=self.EMPTY_LOCAL_PROMPT), cwd=str(alias),
+        )
+        self.assertEqual(self._session_rows()[0][3], self.home)
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_import_appends_to_unterminated_index_and_normalizes_piped_title(self):
+        self._session("preserved-session", name="Native title")
+        self._session("import-a", name="Plan|Review|Ship")
+        self._session("import-b", name="Second imported session")
+        index = Path(self.sessions_file)
+        original = f"\npreserved-session|Existing wrapper alias|2026-10-13T10:00:00Z|{self.cwd}".encode()
+        index.write_bytes(original)
+
+        output = self._checked_tty([("Select session to resume", "q\n")])
+
+        self.assertEqual(index.read_bytes(), original + (
+            f"\nimport-a|Plan Review Ship|2026-10-13T10:00:00Z|{self.cwd}\n"
+            f"import-b|Second imported session|2026-10-13T10:00:00Z|{self.cwd}\n"
+        ).encode())
+        self.assertIn("Existing wrapper alias", output)
+        self.assertIn("Plan Review Ship", output)
+        self.assertIn("Second imported session", output)
+        self.assertEqual(self._native_name("import-a"), "Plan|Review|Ship")
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_legacy_piped_title_is_repaired_and_can_be_reclassified(self):
+        workspace = Path(self._session("legacy-import", name="Legacy|piped title"), "workspace.yaml")
+        native_before = workspace.read_bytes()
+        destination = Path(self.cwd, "destination")
+        destination.mkdir()
+        index = Path(self.sessions_file)
+        index.write_bytes(f"legacy-import|Legacy|piped title|2026-10-13T10:00:00Z|{self.cwd}".encode())
+
+        output = self._checked_tty(self._reclassify_actions(destination), args=["--all"])
+
+        self.assertIn("Legacy piped title", output)
+        self.assertIn(f"Previous list location: {self.cwd}", output)
+        self.assertIn(f"Session now appears in the copilot-s list for {destination}", output)
+        self.assertEqual(
+            index.read_bytes(),
+            f"legacy-import|Legacy piped title|2026-10-13T10:00:00Z|{destination}\n".encode(),
+        )
+        self.assertEqual(workspace.read_bytes(), native_before)
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_reclassification_refuses_piped_row_that_does_not_match_workspace(self):
+        self._session("ambiguous-import", name="Legacy|piped title")
+        other = Path(self.cwd, "other")
+        other.mkdir()
+        index = Path(self.sessions_file)
+        # Matching title but a different recorded directory is not enough
+        # to reconstruct the old import or guess which fields were intended.
+        original = f"ambiguous-import|Legacy|piped title|2026-10-13T10:00:00Z|{other}".encode()
+        index.write_bytes(original)
+
+        output = self._checked_tty([
+            ("Select session to resume", "m\n"),
+            ("Session number", "1\n"),
+            ("Select session to resume", "q\n"),
+        ], args=["--all"])
+
+        self.assertIn("ambiguous fields and was left unchanged", output)
+        self.assertNotIn("Destination directory", output)
+        self.assertNotIn("Type yes to confirm", output)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_reclassification_rejects_bad_selection_and_unsafe_or_missing_paths(self):
+        self._session("move-me")
+        index = Path(self.sessions_file)
+        original = f"move-me|Keep me here|2026-10-13T10:00:00Z|{self.cwd}\n".encode()
+        index.write_bytes(original)
+        Path(self.cwd, "not a directory").touch()
+        for name in ("bad|path", "bad\tpath"):
+            Path(self.cwd, name).mkdir()
+        start = [("Select session to resume", "m\n")]
+        quit_menu = [("Select session to resume", "q\n")]
+
+        for number in ("1-2", "99"):
+            with self.subTest(number=number):
+                output = self._checked_tty(start + [("Session number", number + "\n")] + quit_menu)
+                self.assertNotIn("Destination directory", output)
+                self.assertEqual(index.read_bytes(), original)
+        for path in ("missing directory", "not a directory", "bad|path", "bad\tpath", "."):
+            with self.subTest(path=path):
+                output = self._checked_tty(start + [
+                    ("Session number", "1\n"),
+                    ("Destination directory", path + "\n"),
+                ] + quit_menu)
+                message = "already this session's list location" if path == "." else "existing, accessible directory"
+                self.assertIn(message, output)
+                self.assertNotIn("Type yes to confirm", output)
+                self.assertEqual(index.read_bytes(), original)
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_reclassification_cancels_and_requires_exact_yes(self):
+        self._session("stay-here")
+        index = Path(self.sessions_file)
+        original = f"stay-here|Keep me here|2026-10-13T10:00:00Z|{self.cwd}\n".encode()
+        index.write_bytes(original)
+        destination = Path(self.cwd, "destination")
+        destination.mkdir()
+        move = self._reclassify_actions(destination)
+        for actions in (
+            move[:1] + [("Session number", "\n"), move[-1]],
+            move[:2] + [("Destination directory", "\n"), move[-1]],
+            *(self._reclassify_actions(destination, confirm=answer)
+              for answer in ("\n", "Yes\n", "yes \n", "\x04")),
+        ):
+            with self.subTest(response=actions[-2]):
+                output = self._checked_tty(actions)
+                self.assertIn("Cancelled.", output)
+                self.assertIn("Bye!", output)
+                self.assertNotIn("Session now appears", output)
+                self.assertEqual(index.read_bytes(), original)
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_reclassification_rejects_stale_or_duplicate_selection(self):
+        self._session("stale-target")
+        self._session("other-session")
+        index = Path(self.sessions_file)
+        row = f"stale-target|Selected title|2026-10-13T10:00:00Z|{self.cwd}\n".encode()
+        other = f"other-session|Second title|2026-10-13T10:00:00Z|{self.cwd}\n".encode()
+        destination = Path(self.cwd, "destination")
+        destination.mkdir()
+        lock_path = index.with_suffix(".lock")
+        for label, concurrent in (
+            ("renamed", row.replace(b"Selected title", b"Concurrent rename") + other),
+            ("removed", other),
+            ("duplicate", row + other + row),
+        ):
+            with self.subTest(change=label):
+                index.write_bytes(row + other)
+
+                def change_at_confirmation():
+                    # Mimic a second index writer after the displayed selection
+                    # was captured, using the real shared lock and atomic replace.
+                    with lock_path.open("a") as holder:
+                        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        staged = index.with_suffix(".test-replacement")
+                        staged.write_bytes(concurrent)
+                        staged.replace(index)
+                    return "yes\n"
+
+                output = self._checked_tty(self._reclassify_actions(destination, confirm=change_at_confirmation))
+                self.assertIn("Select it again", output)
+                self.assertIn("List location was not changed", output)
+                self.assertNotIn("Session now appears", output)
+                self.assertEqual(index.read_bytes(), concurrent)
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_reclassification_reports_lock_contention_without_writing(self):
+        self._session("busy-target")
+        index = Path(self.sessions_file)
+        original = f"busy-target|Keep me here|2026-10-13T10:00:00Z|{self.cwd}\n".encode()
+        index.write_bytes(original)
+        destination = Path(self.cwd, "destination")
+        destination.mkdir()
+        with index.with_suffix(".lock").open("a") as holder:
+            def hold_at_confirmation():
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return "yes\n"
+
+            output = self._checked_tty(self._reclassify_actions(destination, confirm=hold_at_confirmation))
+        self.assertIn("session list is busy", output)
+        self.assertIn("List location was not changed", output)
+        self.assertIn("Bye!", output)
+        self.assertNotIn("Session now appears", output)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_reclassified_location_survives_refresh_keep_and_concurrent_move_on_rename(self):
+        session_id = "resumable-target"
+        directory = Path(self._session(session_id, name="unnamed"))
+        workspace = directory / "workspace.yaml"
+        destination = Path(self.cwd, "destination")
+        destination.mkdir()
+        concurrent_destination = Path(self.cwd, "another list location")
+        concurrent_destination.mkdir()
+        self._checked_tty(self._reclassify_actions(destination, quit_prompt=self.EMPTY_LOCAL_PROMPT))
+        refreshed_workspace = workspace.read_bytes().replace(b"name: unnamed\n", b"name: Refreshed title\n")
+        workspace.write_bytes(refreshed_workspace)
+
+        actions = [("Select session to resume", "1\n"), ("[K/r/d]:", "k\n")]
+        output = self._checked_tty(actions, cwd=str(destination))
+        self.assertRegex(output, r"1\)(?:\x1b\[[0-9;]*m)? Refreshed title")
+        self.assertIn("Session kept:", output)
+        self.assertEqual(
+            self._session_rows(),
+            [[session_id, "Refreshed title", "2026-10-13T10:00:00Z", str(destination)]],
+        )
+        self.assertIn(f"--resume={session_id}", self._copilot_args())
+        self.assertNotIn("-C", self._copilot_args())
+
+        def reclassify_before_rename_is_saved():
+            moved = self._checked_tty(self._reclassify_actions(concurrent_destination), args=["--all"])
+            self.assertIn(f"Session now appears in the copilot-s list for {concurrent_destination}", moved)
+            return "Updated list alias\n"
+
+        output = self._checked_tty([
+            ("Select session to resume", "1\n"),
+            ("[K/r/d]:", "r\n"),
+            ("New name:", reclassify_before_rename_is_saved),
+        ], cwd=str(destination))
+        self.assertIn("Session saved:", output)
+        self.assertEqual(
+            self._session_rows(),
+            [[session_id, "Updated list alias", "2026-10-13T10:00:00Z", str(concurrent_destination)]],
+        )
+        self.assertEqual(workspace.read_bytes(), refreshed_workspace)
+
+    def test_reclassified_empty_session_cleanup_uses_recorded_working_directory(self):
+        destination = Path(self.cwd, "other")
+        destination.mkdir()
+        empty_id, empty_directory = self._cleanup_fixture(1)
+        self._session("local-anchor", name="Local active session")
+        env = self._cleanup_env()
+        self._checked_tty(self._reclassify_actions(destination), env=env)
+
+        cleanup = [
+            ("Select session to resume", "c\n"),
+            ("Also include recent empty sessions", "\n"),
+        ]
+        output = self._checked_tty(
+            cleanup + [("Select session to resume", "q\n")], env=env, cwd=str(destination),
+        )
+        self.assertIn("No empty sessions are eligible", output)
+        self.assertTrue(os.path.isdir(empty_directory))
+        self.assertEqual(next(row[3] for row in self._session_rows() if row[0] == empty_id), str(destination))
+
+        output = self._checked_tty(cleanup + [
+            ("Type 'yes' to move 1 session(s)", "yes\n"),
+            ("Select session to resume", "q\n"),
+        ], env=env)
+        self.assertIn(f"- {empty_id}  created", output)
+        self.assertIn("Moved: 1", output)
+        self.assertFalse(os.path.exists(empty_directory))
+        self.assertEqual([row[0] for row in self._session_rows()], ["local-anchor"])
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_moving_last_local_session_requires_explicit_all_for_wider_cleanup(self):
+        destination = Path(self.cwd, "destination")
+        destination.mkdir()
+        self._session("local-anchor", name="Local active session")
+        foreign, foreign_dir = self._cleanup_fixture(1, cwd=str(destination))
+        cleanup = [
+            ("Select session to resume", "c\n"),
+            ("Also include recent empty sessions", "\n"),
+        ]
+        output = self._checked_tty(
+            cleanup + self._reclassify_actions(destination)[:-1] + [
+                (self.EMPTY_LOCAL_PROMPT, "c\n"),
+                (self.EMPTY_LOCAL_PROMPT, "a\n"),
+            ] + cleanup + [
+                ("Type 'yes' to move 1 session(s)", "\n"),
+                ("Select session to resume", "q\n"),
+            ],
+            env=self._cleanup_env(),
+        )
+
+        moved = f"Session now appears in the copilot-s list for {destination}"
+        self.assertIn(moved, output)
+        self.assertIn("All Sessions", output)
+        before_move, after_move = output.split(moved, 1)
+        local_view, all_view = after_move.split("All Sessions", 1)
+        self.assertIn("No empty sessions are eligible", before_move)
+        self.assertNotIn(foreign, before_move)
+        self.assertIn("Still in local view", local_view)
+        self.assertNotIn("Also include recent empty sessions", local_view)
+        self.assertNotIn(foreign, local_view)
+        self.assertIn(f"- {foreign}  created", all_view)
+        self.assertIn("Cancelled. Nothing was changed.", all_view)
+        self.assertTrue(Path(foreign_dir).is_dir())
+        self.assertFalse(Path(self.home, ".copilot-s-quarantine").exists())
+        self.assertFalse(os.path.exists(self.copilot_log))
 
     def _cleanup_fixture(self, number, cwd=None):
         session_id = "12345678-1234-1234-abcd-%012x" % number
@@ -1731,37 +2132,6 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
             self.state_dir, "legacy-session", "copilot-s-context.json"
         )))
 
-    def test_rtk_all_menu_resume_checks_other_project_then_allows_clean_project(self):
-        import test_copilot_session_report as fixture
-        other = os.path.join(self.home, "other-project")
-        os.makedirs(os.path.join(other, ".git"))
-        directory = self._session("foreign-menu-session", name="Foreign session", cwd=other)
-        hook = os.path.join(other, ".github", "hooks", "filter.json")
-        fixture.write(hook, json.dumps({"version": 1, "hooks": {
-            "preToolUse": [{"type": "command", "bash": "rtk hook copilot"}]}}))
-        fixture.write(os.path.join(self.fake_bin, "rtk"),
-                      "#!%s\n%s" % (sys.executable, fixture.FAKE_RTK), True)
-        env = self._env({
-            "COPILOT_SESSION_REPORT_HELPER": str(fixture.HELPER),
-            "COPILOT_S_RTK_PLUGIN_DIR": str(fixture.PLUGIN),
-            "FAKE_COPILOT_MODE": "idle",
-        })
-        status, output, actions = self._run_tty(
-            env, actions=[("Select session to resume", "1\n")],
-            copilot_s_args=["--all", "--rtk"])
-        self.assertEqual(status, 1, output)
-        self.assertEqual(actions, 1, output)
-        self.assertIn("RTK mode refused", output)
-        self.assertFalse(os.path.exists(self.copilot_log))
-        os.unlink(hook)
-        status, output, actions = self._run_tty(
-            env, actions=[("Select session to resume", "1\n"), ("[K/r/d]:", "k\n")],
-            copilot_s_args=["--all", "--rtk"])
-        self.assertEqual(status, 0, output)
-        self.assertEqual(actions, 2, output)
-        self.assertIn("--resume=foreign-menu-session", self._copilot_args())
-        self.assertTrue(os.path.isfile(os.path.join(directory, "workspace.yaml")))
-
     def test_resumed_launch_forces_auto_and_preserves_non_model_arguments(self):
         self._session("resumed-auto-session")
         status, output, actions = self._run_tty(
@@ -1941,110 +2311,6 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
         self.assertIn("Bye!", output)
         self.assertFalse(os.path.exists(self.copilot_log))
         self.assertEqual(self._commands("context-update"), [])
-
-
-class TestRTKAutomaticPublication(BaseHomeTestCase):
-    """Real launcher/helper/worker, but only synthetic Copilot and RTK."""
-
-    CONTEXT_SUMMARY = TestContextMetricsSessionManager.CONTEXT_SUMMARY
-    _run_tty = TestContextMetricsSessionManager._run_tty
-    _env = TestContextMetricsSessionManager._env
-    _session = TestContextMetricsSessionManager._session
-
-    def setUp(self):
-        TestContextMetricsSessionManager.setUp(self)
-        from pathlib import Path
-        import test_copilot_session_report as fixture
-        self.fixture = fixture
-        fixture.write(Path(self.fake_bin) / "rtk",
-                      "#!%s\n%s" % (sys.executable, fixture.FAKE_RTK), True)
-        (Path(self.fake_bin) / "python3").symlink_to(sys.executable)
-        self.observed = Path(self.home) / "reporter-events.jsonl"
-        self.publisher_pid = Path(self.home) / "publisher-pid"
-        self.release_copilot = Path(self.home) / "release-copilot"
-        self.reporter = Path(self.home) / "observed-session-report.py"
-        fixture.write(self.reporter, (
-            "import json,os,pathlib,runpy,sys\n"
-            "command=sys.argv[1]\n"
-            "pidfile=pathlib.Path(os.environ['TEST_PUBLISHER_PID'])\n"
-            "if command=='rtk-publisher': pidfile.write_text(str(os.getpid()))\n"
-            "living=None\n"
-            "if command=='finish' and pidfile.exists():\n"
-            "    try: os.kill(int(pidfile.read_text()),0); living=True\n"
-            "    except ProcessLookupError: living=False\n"
-            "with open(os.environ['TEST_REPORTER_EVENTS'],'a') as f:\n"
-            "    f.write(json.dumps({'command':command,'publisher_alive_at_finish':living})+'\\n')\n"
-            "runpy.run_path(%r,run_name='__main__')\n" % str(fixture.HELPER)))
-        # The synthetic Copilot writes its private DB, waits for the real
-        # launch-scoped worker's first active publication, then lets the PTY
-        # observer release it. It cannot run any installed CLI.
-        with (Path(self.fake_bin) / "copilot").open("a") as out:
-            out.write(
-                "\nimport time\n"
-                "if os.environ.get('RTK_DB_PATH'):\n"
-                "    pathlib.Path(os.environ['RTK_DB_PATH']).write_text(%r)\n"
-                "    rid=pathlib.Path(os.environ['COPILOT_S_RUN_DIR']).name\n"
-                "    pub=pathlib.Path(os.environ['HOME'])/'.copilot/copilot-s-rtk-export/v1/runs'/(rid+'.json')\n"
-                "    deadline=time.monotonic()+10\n"
-                "    while not pub.exists() and time.monotonic()<deadline: time.sleep(.025)\n"
-                "    assert pub.exists(), 'no automatic active publication'\n"
-                "    print('FAKE_AUTO_ACTIVE',flush=True)\n"
-                "    while not pathlib.Path(os.environ['TEST_RELEASE_COPILOT']).exists() and time.monotonic()<deadline:\n"
-                "        time.sleep(.025)\n" % json.dumps(fixture.GAIN))
-        self._session("automatic-session")
-
-    def automatic_env(self, **extra):
-        return self._env(dict({
-            "COPILOT_SESSION_REPORT_HELPER": str(self.reporter),
-            "COPILOT_S_RTK_PLUGIN_DIR": str(self.fixture.PLUGIN),
-            "TEST_PUBLISHER_PID": str(self.publisher_pid),
-            "TEST_REPORTER_EVENTS": str(self.observed),
-            "TEST_RELEASE_COPILOT": str(self.release_copilot),
-            "FAKE_COPILOT_MODE": "idle",
-        }, **extra))
-
-    def events(self):
-        return [json.loads(s) for s in self.observed.read_text().splitlines()] if self.observed.exists() else []
-
-    def test_rtk_worker_publishes_without_action_and_is_reaped_before_finalization(self):
-        from pathlib import Path
-        def observe_active():
-            paths = list((Path(self.home) / ".copilot/copilot-s-rtk-export/v1/runs").glob("*.json"))
-            self.assertEqual(len(paths), 1)
-            publication = json.loads(paths[0].read_bytes())
-            self.assertEqual(publication["run"]["record_state"], "active-unfinalized")
-            self.assertEqual(publication["run"]["session"]["id"], "automatic-session")
-            self.assertEqual(publication["run"]["rtk"]["stats"]["total_commands"], 2)
-            self.assertTrue(self.publisher_pid.exists())
-            self.release_copilot.write_text("exit synthetic Copilot")
-            return ""
-        status, output, actions = self._run_tty(
-            self.automatic_env(),
-            actions=[("Select session to resume", "1\n"), ("FAKE_AUTO_ACTIVE", observe_active), ("[K/r/d]:", "k\n")],
-            timeout=25, copilot_s_args=["--rtk"])
-        self.assertEqual(status, 0, output)
-        self.assertEqual(actions, 3, output)
-        events = self.events()
-        self.assertEqual(sum(e["command"] == "rtk-publisher" for e in events), 1)
-        finishes = [e for e in events if e["command"] == "finish"]
-        self.assertEqual(len(finishes), 1)
-        self.assertIs(finishes[0]["publisher_alive_at_finish"], False, "finish must follow worker reap")
-        path = next((Path(self.home) / ".copilot/copilot-s-rtk-export/v1/runs").glob("*.json"))
-        self.assertEqual(json.loads(path.read_bytes())["run"]["record_state"], "finalized")
-        self.assertFalse((Path(self.home) / ".copilot/copilot-s-rtk-export/v1.json").exists())
-
-    def test_normal_and_failed_rtk_preflight_never_start_worker(self):
-        status, output, _ = self._run_tty(
-            self.automatic_env(),
-            actions=[("Select session to resume", "1\n"), ("[K/r/d]:", "k\n")])
-        self.assertEqual(status, 0, output)
-        self.assertNotIn("rtk-publisher", [e["command"] for e in self.events()])
-        status, output, _ = self._run_tty(
-            self.automatic_env(TEST_RTK_VERSION="0.0.0"), copilot_s_args=["--rtk"],
-            actions=[("Select session to resume", "1\n")])
-        self.assertNotEqual(status, 0, output)
-        self.assertIn("RTK mode refused", output)
-        self.assertNotIn("rtk-publisher", [e["command"] for e in self.events()])
 
 
 class TestModelRefreshMenu(BaseHomeTestCase):
@@ -3168,6 +3434,8 @@ TestDraftRefreshMenu.sourceable = TestBalancedRefreshMenuDetails.sourceable
 
 
 class TestModelRefreshDistribution(BaseHomeTestCase):
+    physical_home = True
+
     def test_new_library_install_copy_symlink_custom_prefix_and_uninstall_preserve_state(self):
         state = os.path.join(self.home, ".copilot", "model-refresh")
         os.makedirs(state)
@@ -3238,6 +3506,31 @@ class TestRegistryLockSafety(BaseHomeTestCase):
              "_", self.sourceable, session_id],
             env=self.env(environment), timeout=15,
         )
+
+    def test_save_appends_distinct_row_without_losing_existing_bytes(self):
+        index = Path(self.registry)
+        existing = self.original.encode() + b"\nother-id|Alias with spaces  |old-stamp|/other"
+        appended = b"new-row-fixture|Changed alias|timestamp|/worktree\n"
+        for label, original, separator in (
+            ("unterminated", existing, b"\n"),
+            ("terminated", existing + b"\n", b""),
+            ("empty", b"", b""),
+        ):
+            with self.subTest(index=label):
+                index.write_bytes(original)
+                result = self._save(session_id="new-row-fixture")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(index.read_bytes(), original + separator + appended)
+
+    def test_save_refuses_to_rewrite_ambiguous_pipe_fields(self):
+        index = Path(self.registry)
+        original = b"lock-fixture|Original|alias|timestamp|/worktree"
+        index.write_bytes(original)
+
+        result = self._save()
+
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(index.read_bytes(), original)
 
     def test_busy_registry_lock_never_allows_an_unlocked_rewrite(self):
         os.mkdir(self.registry + ".lock")
