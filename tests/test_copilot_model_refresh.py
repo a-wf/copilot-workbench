@@ -5168,12 +5168,13 @@ class TestDraftRecommendationPolicy(LiveRefreshCase):
         self.mod.BENCHMARK_FETCHER = self.fetch_benchmarks
         self.markdown = self.live_prices(new=12, cheap=15, new_long=18)
 
-    def source_metrics(self, current="70%", candidate="80%", effort="medium"):
+    def source_metrics(self, current="70%", candidate="80%", effort="medium",
+                       result_dates=("2026-10-19", "2026-11-05")):
         # Each subcase changes the fixture page. Remove the preceding case's
         # cache so the real five-minute reuse policy cannot hide that change.
         Path(self.paths.benchmarks).unlink(missing_ok=True)
         self.benchmark_pages[BOARD_PAGE + ".md"] = board_fixture((
-            (SOL, effort, current, "2026-10-19"), (NEW, effort, candidate, "2026-11-05")))
+            (SOL, effort, current, result_dates[0]), (NEW, effort, candidate, result_dates[1])))
         pair = next(p for p in self.b.PAIRS if p["provider"] == "benchleader"
                     and {mid for mid, _ in p["models"]} == {SOL, NEW})
         self.benchmark_pages[pair["url"]] = comparison_fixture(
@@ -5184,6 +5185,115 @@ class TestDraftRecommendationPolicy(LiveRefreshCase):
         ctx = self.context(ages, benchmark_age)
         row = self.rows(ctx)[key]
         return ctx, row, self.mod.draft_ranking(ctx, row)
+
+    def draft_why(self, *args, expected_rc=0):
+        before = self.routing_bytes()
+        with mock.patch.dict(os.environ, {"COLUMNS": ""}):
+            rc, out, err = self.cli("propose", "--review", "--draft", "--offline", *args)
+        self.assertEqual((rc, err), (expected_rc, ""), out)
+        self.assertEqual(self.routing_bytes(), before)
+        self.assertIn("\nWhy (short", out)
+        why = out.split("\nWhy (short", 1)[1].split("\n\n", 1)[0]
+        return out, why
+
+    def assert_coder_comparison(self, why, current, candidate, verdict, *, kept=False):
+        label = "FrontierCode 2.0"
+        self.assertEqual(why.count(label), 1, why)
+        line = next(line for line in why.splitlines() if label in line)
+        for token in (" coder — ", "reference only", "medium", f"{SOL} {current} vs {NEW} {candidate}"):
+            self.assertIn(token, line)
+        self.assertEqual("kept" in line, kept, line)
+        self.assertTrue(line.endswith(verdict), line)
+
+    def test_kept_coder_why_reports_scores_for_cheaper_and_pricier_ineligible_candidates(self):
+        self.source_metrics("89.25%", "61.5%")
+        for price, status in ((5, "not eligible (cheaper)"), (12, "not eligible")):
+            with self.subTest(price=price):
+                self.markdown = self.live_prices(new=price, cheap=15, new_long=18).replace(
+                    f"| {NEW} | GA | Powerful".encode(), f"| {NEW} | GA | Lightweight".encode())
+                self.context()
+
+                out, why = self.draft_why("--details", expected_rc=3)
+
+                self.assertIn("DRAFT\tnone\t0\t0", out)
+                self.assertFalse(Path(self.paths.proposal).exists())
+                self.assertRegex(out, re.escape(f"{status}: {NEW}") + r" .*Category Lightweight")
+                self.assert_coder_comparison(why, "89.25%", "61.5%", "favours current", kept=True)
+
+    def test_benchmark_precision_matches_compact_details_and_draft_why(self):
+        for scores, displayed in (
+                (("81.2341%", "81.2342%"), ("81.2341%", "81.2342%")),
+                (("41.4000%", "42.5000%"), ("41.4%", "42.5%"))):
+            with self.subTest(scores=scores), mock.patch.dict(os.environ, {"COLUMNS": ""}):
+                self.source_metrics(*scores)
+                self.context()
+                current, candidate = displayed
+
+                rc, compact, err = self.cli("propose", "--review", "--offline")
+                self.assertEqual((rc, err), (3, ""), compact)
+                self.assertNotIn("===== Details (full report) =====", compact)
+                _, why = self.draft_why()
+                doc = self.read_json(self.paths.proposal)
+                rc, details, err = self.cli("details", "--proposal-id", doc["proposal_id"])
+                self.assertEqual((rc, err), (0, ""), details)
+
+                coder = next(row for row in doc["draft"]["rows"] if row["route"] == "coder")
+                self.assertEqual((coder["decision"], coder["basis"], coder["values"]["model"]),
+                                 ("open", "benchmark", NEW))
+                self.assertEqual(doc["selected"], [])
+                # The republished run appears only once in the short Why.
+                self.assert_coder_comparison(why, current, candidate, "favours candidate")
+
+                pair = re.escape(f"current {SOL} {current} · option {NEW} {candidate}")
+                report, _, sources = details.partition("Third-party comparison pages")
+                for view, text in (("compact", compact), ("details", report)):
+                    with self.subTest(view=view):
+                        self.assertRegex(text, rf"(?m)^[ \t]*- FrontierCode 2\.0[^:\n]*: {pair}"
+                                               r"[^\n]* — COUNTED for this route")
+                self.assertIn(f"{SOL} {current}; {NEW} {candidate}", sources)
+                self.assertIn(f"{SOL}: medium {current} (result dated", sources)
+                self.assertIn(f"{NEW}: medium {candidate} (result dated", sources)
+
+    def test_draft_why_keeps_counted_evidence_for_other_candidates(self):
+        self.source_metrics("78.5%", "64.25%")
+        for case, price, not_offered in (
+                ("offered", 8, None),
+                ("considered", 12, "eligible but not offered"),
+                ("blocked", 8, "not eligible (cheaper)")):
+            with self.subTest(case=case):
+                self.markdown = self.live_prices(new=price, cheap=5)
+                if case == "blocked":
+                    self.markdown = self.markdown.replace(f"| {NEW} | GA | Powerful".encode(),
+                                                          f"| {NEW} | GA | Lightweight".encode())
+                self.context()
+
+                out, why = self.draft_why("--details")
+
+                doc = self.read_json(self.paths.proposal)
+                coder = next(row for row in doc["draft"]["rows"] if row["route"] == "coder")
+                self.assertEqual((coder["decision"], coder["basis"], coder["values"]["model"]),
+                                 ("open", "savings", CHEAP))
+                offered = {alt["values"]["model"] for alt in doc["alternatives"] if alt["route"] == "coder"}
+                self.assertEqual(NEW in offered, case == "offered")
+                if not_offered:
+                    self.assertRegex(out, re.escape(not_offered) + r".*: " + re.escape(NEW) + r" \(blended")
+                self.assert_coder_comparison(why, "78.5%", "64.25%", "favours current")
+
+    def test_draft_why_omits_stale_unknown_or_uncounted_scores(self):
+        self.markdown = self.live_prices(new=5, cheap=6)
+        for case, age, effort, dates in (
+                ("stale cache", DAY + 1, "medium", ("2026-10-19", "2026-11-05")),
+                ("unknown result date", 0, "medium", ("2026-10-19", "")),
+                ("other reasoning effort", 0, "max", ("2026-10-19", "2026-11-05"))):
+            with self.subTest(case=case):
+                self.source_metrics("63.5%", "87.5%", effort, dates)
+                self.context(benchmark_age=age)
+
+                _, why = self.draft_why()
+
+                self.assertIn("coder — Savings (price only)", why)
+                for token in ("FrontierCode 2.0", "63.5%", "87.5%"):
+                    self.assertNotIn(token, why)
 
     def test_unique_fresh_exact_effort_nonregressive_benchmark_precedes_savings(self):
         self.markdown = self.live_prices(new=12, cheap=5)
@@ -5222,6 +5332,17 @@ class TestDraftRecommendationPolicy(LiveRefreshCase):
         self.assertEqual((alt["model"], basis), (NEW, "savings"))
         self.assertEqual(self.mod.draft_evidence(alt), ("none", 0, 0))
         self.assertIn("NOT", self.mod.draft_basis_text(alt, basis))
+
+        _, why = self.draft_why()
+
+        self.assertIn("coder — Savings (price only)", why)
+        self.assert_coder_comparison(why, "80%", "80%", "equal")
+
+        self.markdown = self.live_prices(new=12, cheap=15)
+        self.context()
+        out, why = self.draft_why(expected_rc=3)
+        self.assertIn("DRAFT\tnone\t0\t0", out)
+        self.assert_coder_comparison(why, "80%", "80%", "equal", kept=True)
 
     def test_adverse_and_mixed_comparable_metrics_are_never_automatic_savings(self):
         self.markdown = self.live_prices(new=5, cheap=6)

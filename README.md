@@ -536,7 +536,12 @@ and `p` returns to that menu instead of launching anything) runs
 policy (the default): it fetches the model list, prices and comparisons,
 then shows ONE numbered **draft mapping** table of every route — a draft
 is only a proposal; nothing is selected or applied until you accept rows
-and then type `yes`. The flow is: fetch → draft table → accept all / some
+and then type `yes`. **Why (short)** shows the benchmark, model scores
+(up to four decimal places), reasoning effort and direction (including
+ties) for counted comparisons with offered, blocked, and other considered
+candidates, whether the row has a draft or is kept. These scores are
+reference only; `d` shows sources and context-only evidence.
+The flow is: fetch → draft table → accept all / some
 rows, keep rows, or repropose rows (as often as you like, on the same rows)
 → check only the accepted models in `/model` → final `yes` → the subagent
 models are updated. The legacy **cost-led** policy (the cheapest eligible

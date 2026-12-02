@@ -2335,7 +2335,8 @@ def evaluate(ctx):
         values = cur["values"]
         row = {"key": key, "label": route["label"], "current": dict(values), "sources": dict(cur["sources"]),
                "proposed": None, "reason": "", "evidence": [], "blocked": [], "alternatives": [],
-               "considered": [], "other_area_count": 0, "alternatives_note": None, "tentative": {}}
+               "considered": [], "blocked_counted": {}, "other_area_count": 0, "alternatives_note": None,
+               "tentative": {}}
         rows.append(row)
         cur_cost = blended_cost(default_rates(snapshot, values["model"])) if values["model"] != INHERIT else None
         row["current_cost"] = cur_cost
@@ -2385,6 +2386,10 @@ def evaluate(ctx):
             elif reasons:
                 if cost is not None and (cur_cost is None or cost < cur_cost):
                     row["blocked"].append((cost, model_id, reasons))
+                    bench = benchmark_comparison(ctx, values["model"], model_id, values["reasoning_effort"],
+                                                 cand_values["reasoning_effort"], key)
+                    if bench["counted"]:
+                        row["blocked_counted"][model_id] = bench["counted"]
                 continue
             f = facts[model_id]
             if model_id == baseline["model"]:
@@ -2565,13 +2570,13 @@ def _attach_alternatives(row, ctx, values, policy, results, cur_cost, cur_long, 
             continue
         cost = blended_cost(default_rates(snapshot, model_id))
         pending = row["tentative"].get(model_id, [])
+        if reasons and not pending and cost is not None and cost < cur_cost:
+            continue  # already listed as a blocked cheaper candidate, with counted evidence kept separately
         # Third-party evidence for this exact directed pair on this route —
         # also shown for candidates that are NOT offered (details view).
         bench = benchmark_comparison(ctx, values["model"], model_id, values["reasoning_effort"],
                                      cand_values["reasoning_effort"], row["key"])
         if reasons and not pending:
-            if cost is not None and cost < cur_cost:
-                continue  # already listed as a blocked cheaper candidate
             row["considered"].append({"model": model_id, "cost": cost, "status": "not eligible", "reasons": reasons,
                                       "benchmark": bench})
             continue
@@ -3498,14 +3503,14 @@ THIRD_PARTY_CAUTION = (
     "recent result. Official pricing and official docs remain the only gates.")
 
 
-def _num(value):
-    return ("%.2f" % value).rstrip("0").rstrip(".")
+def _num(value, decimals=2):
+    return ("%.*f" % (decimals, value)).rstrip("0").rstrip(".")
 
 
 def _score(value, unit):
     if value is None:
         return "n/a"
-    return _num(value) + ("%" if unit == "%" else "")
+    return _num(value, 4) + ("%" if unit == "%" else "")
 
 
 def benchmark_summary(ctx):
@@ -3638,13 +3643,22 @@ def _bench_notes(bench, indent):
     return out
 
 
-def _counted_text(x, cur, cand):
+def _counted_text(x, cur, cand, short_efforts=None):
     label = _safe_text(x["label"], 80)
+    current_score = _score(x["current"], x["unit"])
+    candidate_score = _score(x["candidate"], x["unit"])
+    if short_efforts is not None:
+        current_effort, candidate_effort = short_efforts
+        effort = current_effort if current_effort == candidate_effort else "%s → %s" % short_efforts
+        direction = ("favours candidate" if x["direction"] > 0 else
+                     "favours current" if x["direction"] < 0 else "equal")
+        return "%s (%s): %s %s vs %s %s — %s" % (
+            label, effort, cur, current_score, cand, candidate_score, direction)
     if x.get("publisher") and x["publisher"] not in label:
         label += " [%s]" % _safe_text(x["publisher"], 60)
     dates = x.get("result_dates") or [None, None]
     return "%s: current %s %s · option %s %s (results dated %s / %s; %s)" % (
-        label, cur, _score(x["current"], x["unit"]), cand, _score(x["candidate"], x["unit"]),
+        label, cur, current_score, cand, candidate_score,
         _safe_text(dates[0] or "not stated", 20), _safe_text(dates[1] or "not stated", 20),
         "higher for the option" if x["direction"] > 0 else ("higher for the current model" if x["direction"] < 0
                                                             else "equal"))
@@ -4696,11 +4710,37 @@ def render_draft_table(ctx, rows, draft, by_route, heading):
     return out
 
 
+def _draft_counted_notes(ctx, row, alt):
+    """Already-counted results across the row, independent of its decision."""
+    current = row["current"]
+    facts = ctx.get("facts") or {}
+
+    def display_name(model):
+        return facts.get(model, {}).get("display_name") or model
+
+    offered = ([alt] if alt is not None else []) + row["alternatives"]
+    candidates = [(a["model"], a["values"]["reasoning_effort"], (a.get("benchmark") or {}).get("counted"))
+                  for a in offered]
+    # Blocked and considered candidates were compared at the route's baseline level.
+    baseline_effort = ctx["defaults"][row["key"]]["reasoning_effort"]
+    candidates += [(c["model"], baseline_effort, (c.get("benchmark") or {}).get("counted"))
+                   for c in row["considered"]]
+    candidates += [(model, baseline_effort, counted) for model, counted in row.get("blocked_counted", {}).items()]
+    prefix = ("kept · " if alt is None else "") + "counted (reference only): "
+    seen = set()
+    notes = []
+    for model, effort, counted in candidates:
+        if not counted or (model, effort) in seen:
+            continue
+        seen.add((model, effort))  # the validated comparison already deduplicates underlying runs
+        notes.extend(prefix + _counted_text(result, display_name(current["model"]), display_name(model),
+                                            (current["reasoning_effort"], effort)) for result in counted)
+    return notes
+
+
 def render_draft_notes(ctx, rows, draft, by_route):
-    """One short line per drafted/accepted row: what kind of fact the draft
-    rests on (alignment / benchmark / documented same-price advantage /
-    savings / your pick), price above the long-context threshold, what is
-    still to confirm; plus revised/exhausted rows and uncorrectable drift."""
+    """Short draft/acceptance reasons and counted comparisons, including on
+    kept rows; also note exhausted drafts and uncorrectable drift."""
     out = []
     for i, (row, d) in enumerate(zip(rows, draft["rows"]), 1):
         alt = by_route.get(row["key"])
@@ -4720,6 +4760,7 @@ def render_draft_notes(ctx, rows, draft, by_route):
             texts.append("no further recommendable candidate (every ranked option was already shown or is excluded) "
                          "— kept%s" % ("; o %d lists the other options with their tradeoffs" % i
                                        if row["alternatives"] else ""))
+        texts += _draft_counted_notes(ctx, row, alt if d["decision"] != "kept" else None)
         if row.get("drift") and not any("alignment" in a["bases"] for a in row["alternatives"]):
             texts.append("effort/context %s · %s differ from the shipped baseline %s · %s and cannot be corrected "
                          "right now (d shows why; copilot-model-refresh.py reset --yes returns all managed overrides "
@@ -4823,7 +4864,7 @@ def render_draft_next(phase, proposal_id_hint=True):
 
 def render_draft_step(ctx, rows, draft, by_route, st, legend=False):
     """Everything shown after a draft step, by phase: the table, the short
-    why per drafted row, then the /model checks (verify), the effective
+    reasons and counted comparisons, then the /model checks (verify), the effective
     routing IF you type yes (final) or the kept routing (none)."""
     phase = st["phase"]
     heads = {"choose": "Draft mapping — every route (row numbers never change; Opt = alternatives, see o ROW):",

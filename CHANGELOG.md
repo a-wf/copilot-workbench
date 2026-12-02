@@ -6,6 +6,18 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-02
+
+### Changed — benchmark scores in menu `p` explanations
+
+- `Why (short)` now includes validated counted benchmark comparisons for
+  drafted and kept routes, including considered and blocked candidates.
+  Each comparison names the benchmark, both models, their scores and
+  reasoning efforts, and whether it favours a model or is equal.
+- Benchmark scores preserve up to four decimal places consistently in
+  short explanations and full details. Recommendation and confirmation
+  rules are unchanged.
+
 ### Changed — menu `p`: role-aware, dated third-party benchmark evidence
 
 - Third-party results now influence suggestions only when they COUNT for

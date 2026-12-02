@@ -5,7 +5,7 @@ set -eo pipefail
 # Global session tracking in ~/.copilot-sessions with per-directory filtering.
 # Format: session_id|name|timestamp|list_directory (defaults to workspace cwd)
 
-COPILOT_S_VERSION="2.0.0"
+COPILOT_S_VERSION="3.0.0"
 
 SESSIONS_FILE="$HOME/.copilot-sessions"
 SESSION_STATE_DIR="$HOME/.copilot/session-state"
