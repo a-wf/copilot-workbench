@@ -539,8 +539,14 @@ is only a proposal; nothing is selected or applied until you accept rows
 and then type `yes`. **Why (short)** shows the benchmark, model scores
 (up to four decimal places), reasoning effort and direction (including
 ties) for counted comparisons with offered, blocked, and other considered
-candidates, whether the row has a draft or is kept. These scores are
-reference only; `d` shows sources and context-only evidence.
+candidates, whether the row has a draft or is kept. For an offered,
+blocked cheaper, or otherwise considered pair with no counted result, it
+can also show one bundled comparison with both scores, the measured effort,
+evaluator, source and original publication date. For example, the Sonnet 5.5 /
+GPT-6.1 Terra Terminal-Bench 4.0 comparison was evaluated by OpenAI and is
+vendor-reported via MultiAI: context only, not counted or a test-review
+benchmark. Bundled citations are never refreshed and do not affect
+recommendations. `d` shows full sources and context.
 The flow is: fetch → draft table → accept all / some
 rows, keep rows, or repropose rows (as often as you like, on the same rows)
 → check only the accepted models in `/model` → final `yes` → the subagent

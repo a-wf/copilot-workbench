@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Offline behavioral contracts for the local-only model refresh transaction.
 
-All facts/prices in this file are SYNTHETIC fixtures, not model-quality or
-availability claims. Every writable path is under a fresh temporary HOME.
-The real shared pricing parser runs, but its transport is always injected.
+Facts/prices supplied by tests are SYNTHETIC fixtures, not model-quality or
+availability claims. Tests for bundled citations exercise the shipped data.
+Every writable path is under a fresh temporary HOME. The real shared pricing
+parser runs, but its transport is always injected.
 """
 
 import contextlib
@@ -5204,6 +5205,133 @@ class TestDraftRecommendationPolicy(LiveRefreshCase):
             self.assertIn(token, line)
         self.assertEqual("kept" in line, kept, line)
         self.assertTrue(line.endswith(verdict), line)
+
+    def set_fixture_route(self, key, model, effort):
+        text = self.routing.read_text()
+        pattern = rf"(?m)(^  {re.escape(key)}:\n    role: [^\n]+\n    copilot: \{{ )model: [^,]+, reasoning_effort: [^,]+"
+        text, changed = re.subn(pattern, rf"\g<1>model: {model}, reasoning_effort: {effort}", text)
+        self.assertEqual(changed, 1, key)
+        self.write(self.routing, text)
+
+    def price_terra_as_saving(self):
+        self.markdown = b"\n".join(
+            line.replace(b"$10", b"$5") if line.startswith(f"| {TERRA} |".encode()) else line
+            for line in self.markdown.splitlines())
+
+    def seed_sonnet_terra_board(self):
+        self.benchmark_pages[BOARD_PAGE + ".md"] = board_fixture((
+            (SONNET, "high", "68%", "2026-10-21"),
+            (TERRA, "high", "79%", "2026-11-07")))
+        self.context()
+
+    def assert_bundled_why(self, why, route, pair, *, kept=False):
+        lines = [line for line in why.splitlines() if f" {route} — " in line and "MultiAI" in line]
+        self.assertEqual(len(lines), 1, why)
+        line = lines[0]
+        for token in ("context only", "not counted", "Terminal-Bench 4.0", "measured effort: high",
+                      pair, "vendor-reported via MultiAI", "evaluated by OpenAI", "published 2026-10-27"):
+            self.assertIn(token, line)
+        self.assertEqual("kept" in line, kept, line)
+        self.assertNotIn("favours", line)
+        return line
+
+    def assert_counted_coder_why_without_bundled_fallback(self, why, *, kept=False):
+        lines = [line for line in why.splitlines() if " coder — " in line]
+        rated = [line for line in lines if "FrontierCode 2.0" in line]
+        self.assertEqual(len(rated), 1, "\n".join(lines))
+        self.assertIn("counted (reference only)", rated[0])
+        self.assertIn(f"{SONNET} 68% vs {TERRA} 79%", rated[0])
+        self.assertEqual("kept" in rated[0], kept, rated[0])
+        for token in ("MultiAI", "Terminal-Bench 4.0", "43%", "41.8%"):
+            self.assertNotIn(token, "\n".join(lines))
+
+    def test_draft_why_cites_shipped_pair_on_kept_test_reviewer_in_both_directions(self):
+        self.seed_cache()
+        self.seed_docs()
+        for current, effort, pair in (
+                (SONNET, "high", f"current {SONNET} 43% vs {TERRA} 41.8%"),
+                (TERRA, "high", f"current {TERRA} 41.8% vs {SONNET} 43%"),
+                (TERRA, "medium", f"current {TERRA} 41.8% vs {SONNET} 43%")):
+            with self.subTest(current=current, effort=effort):
+                if (current, effort) != (SONNET, "high"):
+                    self.set_fixture_route("test-reviewer", current, effort)
+
+                out, why = self.draft_why(expected_rc=3)
+
+                self.assertIn("DRAFT\tnone\t0\t0", out)
+                self.assertFalse(Path(self.paths.proposal).exists())
+                self.assertFalse(Path(self.paths.benchmarks).exists())
+                line = self.assert_bundled_why(why, "test-reviewer", pair, kept=True)
+                self.assertIn("not a test-review benchmark", line)
+                self.assertEqual("not the route's effort levels" in line, effort != "high", line)
+
+    def test_draft_why_cites_pair_for_hard_blocked_cheaper_terra_without_offering_it(self):
+        self.set_fixture_route("coder", SONNET, "high")
+        self.price_terra_as_saving()
+        # A known unsupported level is a hard block, not a tentative option
+        # that could become eligible with a review answer.
+        self.config["verified_capabilities"]["models"][TERRA]["reasoning_levels"] = ["max"]
+        self.save_config()
+        self.seed_sonnet_terra_board()
+
+        out, why = self.draft_why("--details", expected_rc=3)
+
+        self.assertIn("DRAFT\tnone\t0\t0", out)
+        self.assertFalse(Path(self.paths.proposal).exists())
+        section = out.split("\n  test-reviewer: ", 1)[1].split("\n  task (built-in): ", 1)[0]
+        self.assertRegex(section, rf"not eligible \(cheaper\): {re.escape(TERRA)}"
+                                  r" [^\n]+reasoning level 'high' not offered per your verified_capabilities")
+        self.assertNotRegex(section, rf"OPTIONAL ALTERNATIVE #\d+: {re.escape(TERRA)}")
+        line = self.assert_bundled_why(why, "test-reviewer", f"current {SONNET} 43% vs {TERRA} 41.8%", kept=True)
+        self.assertIn("not a test-review benchmark", line)
+        self.assertNotIn("not the route's effort levels", line)
+        # The same blocked pair has a counted coding result. It gets no
+        # duplicate bundled line, and the favourable result cannot unblock it.
+        self.assert_counted_coder_why_without_bundled_fallback(why, kept=True)
+
+    def test_draft_why_uses_counted_result_instead_of_bundled_for_the_same_offered_pair(self):
+        self.set_fixture_route("coder", SONNET, "high")
+        # Terra is independently recommendable on price even though the
+        # non-counted comparison has it behind Sonnet.
+        self.price_terra_as_saving()
+        self.seed_cache()
+        self.seed_docs()
+
+        for counted, basis in ((False, "savings"), (True, "benchmark")):
+            with self.subTest(counted=counted):
+                if counted:
+                    self.seed_sonnet_terra_board()
+
+                _, why = self.draft_why()
+
+                doc = self.read_json(self.paths.proposal)
+                coder = next(row for row in doc["draft"]["rows"] if row["route"] == "coder")
+                self.assertEqual((coder["decision"], coder["basis"], coder["values"]["model"]),
+                                 ("open", basis, TERRA))
+                self.assertEqual(doc["selected"], [])
+                self.assertEqual(doc["route_changes"], [])
+                if counted:
+                    self.assert_counted_coder_why_without_bundled_fallback(why)
+                else:
+                    self.assert_bundled_why(why, "coder", f"current {SONNET} 43% vs {TERRA} 41.8%")
+
+    def test_draft_why_skips_incomplete_bundled_pairs(self):
+        self.set_fixture_route("coder", SONNET, "high")
+        self.markdown = self.live_prices(new=12, cheap=5)
+        self.seed_cache()
+        self.seed_docs()
+        citation = next(r for r in self.b.RESEARCH if r["benchmark"] == "Terminal-Bench 4.0")
+        incomplete = tuple(dict(citation, id=f"fixture-missing-{model}", benchmark="Incomplete bundled pair",
+                                values=tuple((mid, None if mid == model else score)
+                                             for mid, score in citation["values"]))
+                           for model in (SONNET, TERRA))
+
+        with mock.patch.object(self.b, "RESEARCH", incomplete):
+            _, why = self.draft_why()
+
+        self.assertIn("coder — Savings (price only)", why)
+        for token in ("Incomplete bundled pair", "MultiAI", "43%", "41.8%"):
+            self.assertNotIn(token, why)
 
     def test_kept_coder_why_reports_scores_for_cheaper_and_pricier_ineligible_candidates(self):
         self.source_metrics("89.25%", "61.5%")

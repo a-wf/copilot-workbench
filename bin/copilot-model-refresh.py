@@ -2335,7 +2335,8 @@ def evaluate(ctx):
         values = cur["values"]
         row = {"key": key, "label": route["label"], "current": dict(values), "sources": dict(cur["sources"]),
                "proposed": None, "reason": "", "evidence": [], "blocked": [], "alternatives": [],
-               "considered": [], "blocked_counted": {}, "other_area_count": 0, "alternatives_note": None,
+               "considered": [], "blocked_counted": {}, "blocked_research": {},
+               "other_area_count": 0, "alternatives_note": None,
                "tentative": {}}
         rows.append(row)
         cur_cost = blended_cost(default_rates(snapshot, values["model"])) if values["model"] != INHERIT else None
@@ -2390,6 +2391,8 @@ def evaluate(ctx):
                                                  cand_values["reasoning_effort"], key)
                     if bench["counted"]:
                         row["blocked_counted"][model_id] = bench["counted"]
+                    if bench["research"]:
+                        row["blocked_research"][model_id] = bench["research"]
                 continue
             f = facts[model_id]
             if model_id == baseline["model"]:
@@ -2571,7 +2574,7 @@ def _attach_alternatives(row, ctx, values, policy, results, cur_cost, cur_long, 
         cost = blended_cost(default_rates(snapshot, model_id))
         pending = row["tentative"].get(model_id, [])
         if reasons and not pending and cost is not None and cost < cur_cost:
-            continue  # already listed as a blocked cheaper candidate, with counted evidence kept separately
+            continue  # already listed as a blocked cheaper candidate, with Why evidence kept separately
         # Third-party evidence for this exact directed pair on this route —
         # also shown for candidates that are NOT offered (details view).
         bench = benchmark_comparison(ctx, values["model"], model_id, values["reasoning_effort"],
@@ -4710,8 +4713,25 @@ def render_draft_table(ctx, rows, draft, by_route, heading):
     return out
 
 
-def _draft_counted_notes(ctx, row, alt):
-    """Already-counted results across the row, independent of its decision."""
+def _draft_research_text(r, current, candidate, cur_name, cand_name, route):
+    """Short form of a directed bundled citation, not a route verdict."""
+    cur_effort = _safe_text(r["efforts"].get(current) or "not stated", 20)
+    cand_effort = _safe_text(r["efforts"].get(candidate) or "not stated", 20)
+    effort = cur_effort if cur_effort == cand_effort else "%s vs %s" % (cur_effort, cand_effort)
+    source = _safe_text(r["source"].partition(" (")[0], 80)
+    evaluator = _safe_text(r["evaluator"].partition(" (")[0], 80)
+    attribution = "%s (evaluated by %s)" % (source, evaluator)
+    if not r["independent"]:
+        attribution = "vendor-reported via " + attribution
+    return "%s (measured effort: %s%s): current %s %s vs %s %s — %s, published %s%s" % (
+        _safe_text(r["benchmark"], 80), effort, "" if r["setup_matches"] else "; not the route's effort levels",
+        cur_name, _score(r["current"], r["unit"]), cand_name, _score(r["candidate"], r["unit"]),
+        attribution, _safe_text(r["published_on"], 20),
+        "; not a test-review benchmark" if route == "test-reviewer" and not r["relevant"] else "")
+
+
+def _draft_benchmark_notes(ctx, row, alt):
+    """Counted results, or one paired bundled citation per uncounted model pair."""
     current = row["current"]
     facts = ctx.get("facts") or {}
 
@@ -4719,27 +4739,44 @@ def _draft_counted_notes(ctx, row, alt):
         return facts.get(model, {}).get("display_name") or model
 
     offered = ([alt] if alt is not None else []) + row["alternatives"]
-    candidates = [(a["model"], a["values"]["reasoning_effort"], (a.get("benchmark") or {}).get("counted"))
+    candidates = [(a["model"], a["values"]["reasoning_effort"], a.get("benchmark") or {})
                   for a in offered]
     # Blocked and considered candidates were compared at the route's baseline level.
     baseline_effort = ctx["defaults"][row["key"]]["reasoning_effort"]
-    candidates += [(c["model"], baseline_effort, (c.get("benchmark") or {}).get("counted"))
+    candidates += [(c["model"], baseline_effort, c.get("benchmark") or {})
                    for c in row["considered"]]
-    candidates += [(model, baseline_effort, counted) for model, counted in row.get("blocked_counted", {}).items()]
-    prefix = ("kept · " if alt is None else "") + "counted (reference only): "
+    candidates += [(model, baseline_effort, {"counted": counted})
+                   for model, counted in row.get("blocked_counted", {}).items()]
+    candidates += [(model, baseline_effort, {"research": research})
+                   for model, research in row.get("blocked_research", {}).items()]
+    prefix = "kept · " if alt is None else ""
+    cur_name = display_name(current["model"])
     seen = set()
     notes = []
-    for model, effort, counted in candidates:
+    counted_models = {model for model, _, bench in candidates if bench.get("counted")}
+    for model, effort, bench in candidates:
+        counted = bench.get("counted")
         if not counted or (model, effort) in seen:
             continue
         seen.add((model, effort))  # the validated comparison already deduplicates underlying runs
-        notes.extend(prefix + _counted_text(result, display_name(current["model"]), display_name(model),
-                                            (current["reasoning_effort"], effort)) for result in counted)
+        notes.extend(prefix + "counted (reference only): " + _counted_text(
+            result, cur_name, display_name(model), (current["reasoning_effort"], effort)) for result in counted)
+    shown = set(counted_models)
+    for model, _, bench in candidates:  # the chosen option comes before its duplicate in alternatives
+        if model in shown:
+            continue
+        result = next((r for r in bench.get("research") or []
+                       if r["current"] is not None and r["candidate"] is not None), None)
+        if result is None:
+            continue
+        shown.add(model)
+        notes.append(prefix + "context only (not counted): " + _draft_research_text(
+            result, current["model"], model, cur_name, display_name(model), row["key"]))
     return notes
 
 
 def render_draft_notes(ctx, rows, draft, by_route):
-    """Short draft/acceptance reasons and counted comparisons, including on
+    """Short draft/acceptance reasons and benchmark comparisons, including on
     kept rows; also note exhausted drafts and uncorrectable drift."""
     out = []
     for i, (row, d) in enumerate(zip(rows, draft["rows"]), 1):
@@ -4760,7 +4797,7 @@ def render_draft_notes(ctx, rows, draft, by_route):
             texts.append("no further recommendable candidate (every ranked option was already shown or is excluded) "
                          "— kept%s" % ("; o %d lists the other options with their tradeoffs" % i
                                        if row["alternatives"] else ""))
-        texts += _draft_counted_notes(ctx, row, alt if d["decision"] != "kept" else None)
+        texts += _draft_benchmark_notes(ctx, row, alt if d["decision"] != "kept" else None)
         if row.get("drift") and not any("alignment" in a["bases"] for a in row["alternatives"]):
             texts.append("effort/context %s · %s differ from the shipped baseline %s · %s and cannot be corrected "
                          "right now (d shows why; copilot-model-refresh.py reset --yes returns all managed overrides "
@@ -4864,7 +4901,7 @@ def render_draft_next(phase, proposal_id_hint=True):
 
 def render_draft_step(ctx, rows, draft, by_route, st, legend=False):
     """Everything shown after a draft step, by phase: the table, the short
-    reasons and counted comparisons, then the /model checks (verify), the effective
+    reasons and benchmark comparisons, then the /model checks (verify), the effective
     routing IF you type yes (final) or the kept routing (none)."""
     phase = st["phase"]
     heads = {"choose": "Draft mapping — every route (row numbers never change; Opt = alternatives, see o ROW):",
