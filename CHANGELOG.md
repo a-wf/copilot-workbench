@@ -6,6 +6,27 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+### Changed — menu `p`: role-aware, dated third-party benchmark evidence
+
+- Third-party results now influence suggestions only when they COUNT for
+  the route (benchmark policy v2): a named benchmark that measures the
+  route's role (FrontierCode 2.0 / SWE Atlas v1.1 for the implementation
+  routes, SWE Atlas v1.1 Test Writing for `tester`, Terminal-Bench for
+  `task`; nothing for reviewer/test-reviewer/planner/discovery, said
+  explicitly), both models' reasoning effort stated and equal to the
+  route's, both results dated within 90 days, each underlying run counted
+  once and none contrary. The same verdict decides offering and drafting
+  (`DRAFT_RANKING_VERSION` 2); aggregator composites never count.
+- New reviewed source: BenchLeader's FrontierCode 2.0 (Artificial
+  Analysis) leaderboard, which states each row's effort and result date;
+  the comparison allowlist also reads SWE Atlas v1.1: Test Writing.
+- Bundled citation-only research (never fetched, refreshed or counted),
+  e.g. MultiAI's secondhand, vendor-reported Terminal-Bench 4.0 numbers.
+- Every option and every considered-but-not-offered candidate shows what
+  counted, each score's provenance, measured setup, result dates and why
+  it counts or is context only. The registry digest (sealed in proposals)
+  binds the policy version, the age cap and the relevance table.
+
 ### Added — change where a session appears in the list (menu `m`)
 
 - New session-menu option `m`: pick one displayed session, enter an

@@ -616,9 +616,16 @@ layers confirmed local overrides on top of them.
 - **Third-party comparisons (`bin/copilot_model_benchmarks.py`).** A
   library next to the helper (installed alongside it; missing/broken =
   "unavailable", official flow unchanged) holding a reviewed registry:
-  providers (fixed host, page layout id, metric allowlist, stated limits)
-  and exact pair pages (URL, canonical page, Copilot model ID ↔ display
-  name). On `propose`/`preview` (never `status`, `select`, `review`,
+  providers (fixed host, page layout id, metric allowlist, stated limits),
+  exact pair pages (`PAIRS`: URL, canonical page, Copilot model ID ↔
+  display name), reviewed leaderboards (`BOARDS`: BenchLeader's
+  FrontierCode 2.0 (AA) board on the same host — model ID ↔ display name,
+  page slug and developer for four registered models, the evaluator and
+  measured setup), the evaluation identity of every metric
+  (`METRIC_EVALS`: benchmark family + underlying run, e.g.
+  `artificial-analysis:frontiercode-2.0`), the role-relevance table
+  (`FAMILIES`, `ROLE_NOTES`) and bundled citation-only research
+  (`RESEARCH`). On `propose`/`preview` (never `status`, `select`, `review`,
   `apply` or `details`) every page not fetched in the last 5 min is GET
   automatically: host resolved once, every address must be public
   (`ipaddress.is_global` and not private/loopback/link-local/reserved/
@@ -632,19 +639,48 @@ layers confirmed local overrides on top of them.
   canonical page, "Last updated", Category Breakdown tables and
   public-lane scores, "Estimated" flagged) verify identity and extract only
   allowlisted metrics (0–100, expected unit); duplicates/unknowns become
-  unknown; no remote free text is stored. Cache
+  unknown; no remote free text is stored. The leaderboard parser
+  (`benchleader-board-md-v1`) checks front-matter `url`, the exact title
+  and "Published by" line, reads "Data as of", and from the single
+  `# | Model | Score | Index | Published` table reads only the registered
+  models' rows (model link + effort link and label must agree, developer
+  must match; score 0–100 %, result date `YYYY-MM-DD`); repeated
+  model/effort rows become unknown; a malformed row linking a registered
+  model poisons the slot(s) it names (or the whole model when its effort
+  is unidentifiable), rows about other models have no effect. Cache
   `model-refresh/benchmark-evidence.json` (0600; registry digest + parser
   version, per page URL, fetch time, page date, SHA-256, layout, efforts,
-  metrics, notes; strict validation, any mismatch ignores the whole file),
-  fresh for 24 h; stale copies are reference only. `comparison(current,
-  candidate, current_effort, candidate_effort)` returns per-source metrics
-  for the directed pair, marks each comparable only when both values exist
-  at the stated setting and are not duplicated/estimated, sets an entry's
-  `setup_matches` only when the page states BOTH models' effort and it
-  equals the route's levels, and reports `supports` (a comparable metric
-  higher for the candidate in a FRESH copy whose setup matches), `mixed`
-  and `providers_disagree` disclosures — never an average, winner, price
-  or cross-source blend. Parsing is linear: headings are recognised with
+  metrics or per-model/effort results with result dates, notes; strict
+  validation, any mismatch ignores the whole file), fresh for 24 h; stale
+  copies are reference only. Retrieval freshness and result age are
+  distinct: result age comes only from a stated per-result date, never
+  from a page's "updated" date or the fetch time. `comparison(current,
+  candidate, current_effort, candidate_effort, route, today)` (policy
+  `BENCHMARK_POLICY_VERSION` 2) returns per-source entries for the directed
+  pair (comparison pages: efforts per column; leaderboards: only rows at
+  the route's exact levels, `setup_matches` by construction), marks each
+  metric comparable only when both values exist at the stated setting and
+  are not duplicated/estimated, and `counted` only when additionally the
+  copy is fresh, the benchmark family is relevant to `route` (composites
+  never), the evaluator is named, the stated efforts equal the route's
+  levels and both result dates are stated, not future and ≤
+  `RESULT_MAX_AGE_DAYS` (90) old — otherwise `not_counted` says why.
+  Every metric records per side the `observed` [effort, value] its source
+  actually states; any two FRESH sources (counted or context-only, e.g. an
+  undated comparison row) stating different values for the same run,
+  model and effort make every row of that run at that effort not counted
+  (→ `conflicts`); a context-only row never becomes eligible this way.
+  Leaderboard entries carry only observed efforts (`efforts[m]` is None
+  when the row is missing/ambiguous; `setup_matches` only when both rows
+  are usable). Counted metrics are then deduplicated by underlying run; `verdict` over the runs is
+  `favours` (≥ 1 higher, none lower) / `adverse` / `mixed` / `none`, with
+  `higher`/`lower` counts, `supports` = `favours`, `role_note` for routes
+  no source measures, bundled `research` citations for the exact pair
+  (never counted; publication date, age, evaluator, independence, setup)
+  and the `mixed`/`providers_disagree` disclosures — never an average,
+  winner, price or cross-source blend. `registry_digest()` binds the
+  registry, boards, citations, relevance table, evaluation identities,
+  policy version, age cap and parser versions. Parsing is linear: headings are recognised with
   string operations (no backtracking pattern), lines over 20,000
   characters are skipped, cells are cut to 1,000 characters before link
   stripping, and the remaining patterns are anchored and bounded.
@@ -709,9 +745,12 @@ layers confirmed local overrides on top of them.
   current model: official Copilot CLI "included" where the current model is
   not, the route's task area where the current model's differs, or
   documented 1M context (long_context routes) / configurable reasoning the
-  current model lacks) and/or `benchmark` (only for a NOT-cheaper model: a
-  fresh reviewed third-party comparison of that exact pair `supports` it at
-  the route's levels); `alignment` (balanced only) is the CURRENT model at
+  current model lacks) and/or `benchmark` (only for a NOT-cheaper model:
+  the counted third-party verdict for that exact pair on that route is
+  `favours` — the same verdict `draft_evidence()` uses, so offer and draft
+  agree); every considered-but-not-offered candidate carries its
+  comparison too (details view: counted line, context counts, citations);
+  `alignment` (balanced only) is the CURRENT model at
   the route's shipped baseline effort/context when the current values
   drifted from it and that model passes every gate there (the overview
   always shows a `drift:` line for such a route, with the option number or
@@ -780,15 +819,16 @@ layers confirmed local overrides on top of them.
   selected. `draft_ranking()` (versioned, `DRAFT_RANKING_VERSION`) only
   ranks a route's offered options (every hard gate, pin and the 10% rule
   already applied; pending only availability/exact level): (1)
-  `alignment`; (2) `benchmark` — the ONLY option whose fresh third-party
-  metrics at the route's exact stated levels are ≥ 1 higher and none lower
-  with no aggregator disagreement; then, only when no such comparable
-  metric separates the pair, (3) `official` — a documented differentiator
+  `alignment`; (2) `benchmark` — the ONLY option whose counted
+  third-party verdict is `favours` (role-relevant, exact stated levels,
+  results ≤ 90 days old, one vote per run; ≥ 1 higher and none lower;
+  `DRAFT_RANKING_VERSION` 2); then, only when no counted result separates
+  the pair, (3) `official` — a documented differentiator
   at IDENTICAL official rates (Default tier; on long_context routes also
   the above-threshold tier and threshold, never imputed), more
   differentiators first, then ID; (4) `savings` — ≥ 10% cheaper, cheapest
   first, labelled a price fact, never a quality claim. Adverse or mixed
-  comparable metrics, several favoured options and documented advantages
+  counted results, several favoured options and documented advantages
   at another price are never drafted automatically (reachable with `o`,
   labelled as tradeoffs, never "best"); effort-mismatched/unstated pages
   stay context only. `draft --proposal-id ID --do CMD` (cache-only, under
@@ -825,7 +865,9 @@ layers confirmed local overrides on top of them.
   evidence, third-party comparison cache (registry digest + per-page record
   hash + freshness), pricing snapshot and generated files, the expected
   output digests, an evidence digest (pricing snapshot and status,
-  capability digest incl. freshness, third-party digest, policy, catalog,
+  capability digest incl. freshness, third-party digest (whose registry
+  digest binds the benchmark counting policy), benchmark policy and draft
+  ranking versions, policy, catalog,
   availability records, local date, each route's decision and options with
   their bases), the sealed `policy`, the numbered options and the sealed
   `draft` (null for a plain proposal). `select

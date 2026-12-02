@@ -56,7 +56,9 @@ What it does
 - Third-party comparisons (bin/copilot_model_benchmarks.py): in the same
   run, the fixed, reviewed public comparison pages listed there (initially
   BenchLeader and BenchLM pages for claude-sonnet-5.5 vs gpt-6.1-terra and
-  gpt-6.1-sol vs gpt-6.2-sol) are fetched AUTOMATICALLY (HTTPS GET only, no
+  gpt-6.1-sol vs gpt-6.2-sol, plus BenchLeader's FrontierCode 2.0
+  leaderboard with per-row effort and result date) are fetched
+  AUTOMATICALLY (HTTPS GET only, no
   query/cookies/auth, public-IP-only DNS check with the connection pinned to
   it, certificate verification on, redirects refused, timeout, shared
   deadline, size cap), parsed by strict versioned per-layout parsers
@@ -67,7 +69,11 @@ What it does
   effort/harness when stated, and cautions; they are never a gate, never
   proof of availability, quality or a reasoning level, never averaged into
   a winner, and third-party prices are never read. Coverage is limited to
-  the reviewed pairs. Failure or absence changes nothing official.
+  the reviewed pairs. Failure or absence changes nothing official. Only
+  COUNTED results (benchmark relevant to the route's role, both efforts
+  stated and equal to the route's, results dated within 90 days, one vote
+  per underlying run) can make an option visible or drafted; bundled
+  citations and everything else are context only.
 - Output: a compact, change-first overview (sources, every route, the
   numbered options with official prices and third-party evidence, coverage
   and cautions, next step). The long report (every route's reasons, all
@@ -123,15 +129,14 @@ What it does
   nothing is selected. Per route it takes, among the route's offered
   options only (every gate above already passed), the first of: (1) the
   same model back at the baseline effort/context ("Alignment"); (2) the
-  ONLY option that fresh third-party metrics measured at this route's
-  exact reasoning levels favour — at least one higher, none lower, no
-  aggregator disagreement ("Benchmark", reference only); and, only when no
-  such comparable metric separates the two models, (3) a documented
+  ONLY option the counted third-party results for this route favour —
+  at least one run higher, none lower ("Benchmark", reference only); and,
+  only when no counted result separates the two models, (3) a documented
   official differentiator at IDENTICAL official rates (both tiers on
   long_context routes, never an imputed price; more differentiators first,
   then model ID — "Documented, same price") or else (4) the cheapest >= 10%
   official saving ("Savings", a price fact, never a quality claim).
-  Options with adverse or mixed comparable metrics, several favoured
+  Options with adverse or mixed counted results, several favoured
   options, or a documented advantage at another price are never drafted
   automatically; they stay reachable with `o` (labelled, never "best").
   `draft --proposal-id ID --do CMD` changes the sealed table: `a` accept
@@ -1782,7 +1787,7 @@ def refresh_capabilities(paths, now, module, fetch):
 
 def _benchmark_unavailable(reason):
     reason = _safe_text(reason, 200)
-    return {"pairs": {}, "warning": reason, "available": False,
+    return {"pairs": {}, "boards": {}, "warning": reason, "available": False,
             "digest": hashlib.sha256(("unavailable:" + reason).encode("utf-8")).hexdigest()}
 
 
@@ -1840,16 +1845,33 @@ def refresh_benchmarks(paths, now, pricing_module, fetch, offline):
             type(ex).__name__, _safe_text(ex, 120)))
 
 
-def benchmark_comparison(ctx, current, candidate, current_effort=None, candidate_effort=None):
-    """Comparison for the DIRECTED pair current -> candidate. Scores can
-    support offering the candidate only where the source states both
-    models' reasoning effort and it equals the route's levels
-    (current_effort / candidate_effort); otherwise they are context only."""
+def _empty_benchmark_comparison(route=None):
+    module = BENCHMARK_MODULE
+    if module is not None and hasattr(module, "empty_comparison"):
+        return module.empty_comparison(route)
+    return {"fresh": [], "stale": [], "research": [], "supports": False, "verdict": "none", "higher": 0, "lower": 0,
+            "counted": [], "conflicts": [], "mixed": False, "providers_disagree": False, "route": route,
+            "role_note": None, "policy_version": None}
+
+
+def _result_age_cap_text():
+    days = getattr(BENCHMARK_MODULE, "RESULT_MAX_AGE_DAYS", None)
+    return str(days) if isinstance(days, int) else "the module's"
+
+
+def benchmark_comparison(ctx, current, candidate, current_effort=None, candidate_effort=None, route=None):
+    """Comparison for the DIRECTED pair current -> candidate on `route`
+    (route key). Results count toward offering the candidate only when the
+    benchmark measures that route's work, the source states both models'
+    reasoning effort and it equals the route's levels (current_effort /
+    candidate_effort), both results are dated within the module's result-age
+    cap (measured against ctx["today"]) and nothing counted is contrary;
+    everything else is context only (see copilot_model_benchmarks.comparison)."""
     bctx = ctx.get("benchmarks")
     module = BENCHMARK_MODULE
     if not bctx or not bctx.get("available") or module is None or current == candidate:
-        return {"fresh": [], "stale": [], "supports": False, "mixed": False, "providers_disagree": False}
-    return module.comparison(bctx, current, candidate, current_effort, candidate_effort)
+        return _empty_benchmark_comparison(route)
+    return module.comparison(bctx, current, candidate, current_effort, candidate_effort, route, ctx.get("today"))
 
 
 def _canonical_sha256(obj):
@@ -2514,11 +2536,13 @@ def _attach_alternatives(row, ctx, values, policy, results, cur_cost, cur_long, 
       the cheapest one itself and lists the others as considered);
     - "official": a concrete documented official differentiator versus the
       current model;
-    - "benchmark": a FRESH reviewed third-party comparison of this exact
-      pair, whose stated reasoning effort for BOTH models equals this
-      route's levels, reports a higher score for it on at least one
-      comparable metric (other metrics may favour the current model; never
-      proof of quality; unstated/different effort is context only);
+    - "benchmark": FRESH reviewed third-party results for this exact pair
+      that COUNT for this route (benchmark relevant to the route's role,
+      stated reasoning effort for BOTH models equal to this route's levels,
+      both results dated within the result-age cap, one vote per underlying
+      run) are higher for it on at least one run and lower on none (never
+      proof of quality; everything else is context only — see
+      copilot_model_benchmarks.comparison);
     - "alignment" (balanced, `align` given): the CURRENT model at the
       route's shipped baseline effort/context, when the current values
       drifted from it and that model passes every gate at those values.
@@ -2541,20 +2565,23 @@ def _attach_alternatives(row, ctx, values, policy, results, cur_cost, cur_long, 
             continue
         cost = blended_cost(default_rates(snapshot, model_id))
         pending = row["tentative"].get(model_id, [])
+        # Third-party evidence for this exact directed pair on this route —
+        # also shown for candidates that are NOT offered (details view).
+        bench = benchmark_comparison(ctx, values["model"], model_id, values["reasoning_effort"],
+                                     cand_values["reasoning_effort"], row["key"])
         if reasons and not pending:
             if cost is not None and cost < cur_cost:
                 continue  # already listed as a blocked cheaper candidate
-            row["considered"].append({"model": model_id, "cost": cost, "status": "not eligible", "reasons": reasons})
+            row["considered"].append({"model": model_id, "cost": cost, "status": "not eligible", "reasons": reasons,
+                                      "benchmark": bench})
             continue
         saving = saving_ok(model_id)
         if saving and not balanced:
-            row["considered"].append({"model": model_id, "cost": cost, "reasons": [],
+            row["considered"].append({"model": model_id, "cost": cost, "reasons": [], "benchmark": bench,
                                       "status": "eligible and >= %d%% cheaper, but another option is cheaper"
                                                 % round(MIN_SAVING_FRACTION * 100)})
             continue
         diffs = documented_differentiators(cur_f, f, policy, long_route)
-        bench = benchmark_comparison(ctx, values["model"], model_id, values["reasoning_effort"],
-                                     cand_values["reasoning_effort"])
         bases = []
         if saving:
             bases.append("saving")
@@ -2565,12 +2592,13 @@ def _attach_alternatives(row, ctx, values, policy, results, cur_cost, cur_long, 
             # anyway and is never "backed" by a cherry-picked metric.
             bases.append("benchmark")
         if not bases:
-            row["considered"].append({"model": model_id, "cost": cost, "reasons": [],
+            row["considered"].append({"model": model_id, "cost": cost, "reasons": [], "benchmark": bench,
                                       "status": "eligible but not offered: not >= %d%% cheaper, no documented "
-                                                "official differentiator and no fresh third-party comparison of "
-                                                "this exact pair reporting a higher score for it (a higher "
-                                                "Category, newer version or higher price is not one)"
-                                                % round(MIN_SAVING_FRACTION * 100)})
+                                                "official differentiator and no counted third-party result for "
+                                                "this route favouring it (role-relevant benchmark, this route's "
+                                                "exact levels, result dated within %s days, none contrary; a "
+                                                "higher Category, newer version or higher price is not one)"
+                                                % (round(MIN_SAVING_FRACTION * 100), _result_age_cap_text())})
             continue
         row["alternatives"].append({
             "route": row["key"], "model": model_id, "values": dict(cand_values), "cost": cost,
@@ -2592,7 +2620,7 @@ def _attach_alternatives(row, ctx, values, policy, results, cur_cost, cur_long, 
             "route": row["key"], "model": model_id, "values": dict(align), "cost": cur_cost,
             "current_cost": cur_cost, "long_route": long_route, "long_cost": cur_long if long_route else None,
             "current_long": cur_long if long_route else None, "differentiators": [], "bases": ["alignment"],
-            "saving_text": None, "benchmark": benchmark_comparison(ctx, model_id, model_id),
+            "saving_text": None, "benchmark": benchmark_comparison(ctx, model_id, model_id, route=row["key"]),
             "current_model": model_id, "align_from": dict(values), "excels_at": None,
             "notes": list(f.get("notes") or []), "pending": list(row["tentative"].get(model_id, [])),
             "level": reasoning_level_status(model_id, align["reasoning_effort"], ctx),
@@ -2614,9 +2642,12 @@ def alternative_why(alt):
     for diff in alt.get("differentiators") or []:
         parts.append("official differentiator: " + diff)
     if "benchmark" in alt.get("bases", []):
-        parts.append("a fresh reviewed third-party comparison of this exact pair, measured at the reasoning levels "
-                     "this route uses as stated by the source, reports a higher score for it on at least one listed "
-                     "metric (others may favour the current model; not proof of quality)")
+        bench = alt.get("benchmark") or {}
+        parts.append("fresh reviewed third-party results that count for this route — a benchmark relevant to its "
+                     "role, measured at this route's exact reasoning levels as stated by the source, results dated "
+                     "within %s days, each underlying run counted once — are higher for it on %d run(s) and lower "
+                     "on none (reference only, not proof of quality; context-only metrics may differ)"
+                     % (_result_age_cap_text(), bench.get("higher", 0)))
     return "; ".join(parts) or "offered"
 
 
@@ -2667,6 +2698,11 @@ def evidence_digest(ctx, rows):
         "user_config": ctx["user_sha"], "verified": ctx["verified_sha"], "today": ctx["today"].isoformat(),
         "review": review_doc(ctx.get("review")),
         "policy": ctx.get("policy"), "benchmarks": (ctx.get("benchmarks") or {}).get("digest"),
+        # The benchmark counting policy (role relevance, result-age cap,
+        # one vote per run) is also bound by the registry digest inside
+        # "benchmarks"; named here so a policy change is explicit.
+        "benchmark_policy": (ctx.get("benchmarks") or {}).get("policy"),
+        "draft_ranking": DRAFT_RANKING_VERSION,
         "economics": economics_digest(),
         "routes": [{"key": r["key"], "current": r["current"], "proposed": r["proposed"],
                     "tentative": r.get("tentative", {}),
@@ -2742,7 +2778,9 @@ def has_pending(pending):
 # the phase and a step counter) lives in the SEALED proposal and is
 # re-validated against a cache-only re-derivation on every command.
 
-DRAFT_RANKING_VERSION = 1
+# 2: the "benchmark" basis uses the role-aware, result-age-capped, one-vote-
+# per-run verdict of copilot_model_benchmarks (policy version 2).
+DRAFT_RANKING_VERSION = 2
 DRAFT_PHASES = ("choose", "confirm")
 DRAFT_DECISIONS = ("open", "accepted", "kept")
 DRAFT_BASES = ("alignment", "benchmark", "official", "savings", "manual")
@@ -2764,29 +2802,19 @@ def _vkey(values):
 
 
 def draft_evidence(alt):
-    """How FRESH third-party metrics measured at EXACTLY this route's levels
-    (the source states both models' effort and it equals the route's) relate
-    the option to the current model: (kind, higher, lower) with kind
-    "none" (no such comparable metric differs — no comparable evidence
-    separates them; pages at another/unstated effort are context only),
-    "favours" (>= 1 higher for the option, none lower, aggregators' own
-    composites do not disagree), "adverse" (only lower) or "mixed"."""
+    """How the COUNTED third-party results (copilot_model_benchmarks
+    .comparison: fresh, role-relevant benchmark, both efforts stated and equal
+    to this route's levels, results dated within the age cap, one vote per
+    underlying run) relate the option to the current model: (kind, higher,
+    lower) with kind "none" (no counted run separates them — everything else
+    is context only), "favours" (>= 1 higher for the option, none lower),
+    "adverse" (only lower) or "mixed". The SAME verdict decides whether the
+    option is offered on the "benchmark" basis, so offer and draft agree."""
     bench = alt.get("benchmark") or {}
-    higher = lower = 0
-    for entry in bench.get("fresh") or []:
-        if not entry.get("setup_matches"):
-            continue
-        for x in entry["metrics"]:
-            if x["comparable"]:
-                higher += x["candidate"] > x["current"]
-                lower += x["candidate"] < x["current"]
-    if not higher and not lower:
+    kind = bench.get("verdict")
+    if kind not in ("none", "favours", "adverse", "mixed"):
         return "none", 0, 0
-    if higher and not lower and not bench.get("providers_disagree"):
-        return "favours", higher, lower
-    if lower and not higher:
-        return "adverse", higher, lower
-    return "mixed", higher, lower
+    return kind, int(bench.get("higher") or 0), int(bench.get("lower") or 0)
 
 
 def _same_official_price(snapshot, current, candidate, long_route):
@@ -2809,15 +2837,16 @@ def draft_ranking(ctx, row):
     options (row["alternatives"]: every hard gate passed). Deterministic:
     1. "alignment": the current model back at the route's baseline
        effort/context;
-    2. "benchmark": the ONLY option that fresh third-party metrics at this
-       route's exact levels favour (>= 1 higher, none lower, no aggregator
-       disagreement) — reference evidence, never proof of quality;
-    3. "official" (no comparable metric separates the two models): a
+    2. "benchmark": the ONLY option the counted third-party results favour
+       (draft_evidence: role-relevant, this route's exact levels, dated
+       within the age cap, one vote per run; >= 1 higher, none lower) —
+       reference evidence, never proof of quality;
+    3. "official" (no counted result separates the two models): a
        documented official differentiator at IDENTICAL official rates (both
        tiers on long_context routes), more differentiators first, then ID;
-    4. "savings" (no comparable metric separates them): >= 10% cheaper on
+    4. "savings" (no counted result separates them): >= 10% cheaper on
        official rates, cheapest first — a price fact, NOT a quality claim.
-    Options with adverse or mixed comparable metrics, several favoured
+    Options with adverse or mixed counted results, several favoured
     options (no ranking between them), and documented advantages at another
     price are never drafted automatically — only via `o` (your pick)."""
     alts = row["alternatives"]
@@ -3462,7 +3491,11 @@ THIRD_PARTY_CAUTION = (
     "quality, of availability or of a reasoning level. Aggregators may republish the same underlying runs, so "
     "agreement between them is not independent confirmation. A score is compared only with the same metric from "
     "the same source; no average, overall winner or price from them is used (their blended prices use other "
-    "assumptions). Official pricing and official docs remain the only gates.")
+    "assumptions). A result COUNTS toward offering an option only when the benchmark measures the route's role, the "
+    "source states both models' reasoning effort and it equals the route's levels, both results carry a stated date "
+    "no older than the result-age cap, and the same underlying run is counted once; anything else, including "
+    "bundled citations and vendor-reported numbers, is context only. A 'fresh' copy means recently retrieved, not a "
+    "recent result. Official pricing and official docs remain the only gates.")
 
 
 def _num(value):
@@ -3480,11 +3513,15 @@ def benchmark_summary(ctx):
     if not b or not b.get("available"):
         return "unavailable — %s (official evidence is unaffected)" % _safe_text(
             (b or {}).get("warning") or "not loaded", 200)
-    pairs = b["pairs"]
+    pairs = dict(b["pairs"])
+    pairs.update(b.get("boards") or {})
     counts = {}
     for st in pairs.values():
         counts[st["status"]] = counts.get(st["status"], 0) + 1
-    text = "%d of %d reviewed comparison pages fresh (< 24h)" % (counts.get("fresh", 0), len(pairs))
+    text = "%d of %d reviewed live pages fresh (< 24h; counting policy v%s: role-relevant benchmarks at the route's " \
+           "exact levels, results dated within %s days)" % (counts.get("fresh", 0), len(pairs),
+                                                            _safe_text(b.get("policy") or "?", 6),
+                                                            _result_age_cap_text())
     if counts.get("stale") or counts.get("future"):
         text += ", %d stale/future-dated (reference only, never used)" % (counts.get("stale", 0)
                                                                           + counts.get("future", 0))
@@ -3560,14 +3597,25 @@ def _setup_text(e, cur, cand, current_effort, option_effort):
     """How the source's stated setup relates to THIS route (shown with every
     source, also when the same comparison is referenced again)."""
     eff = e["efforts"]
+    if e.get("source_kind") == "board":
+        # Only the rows actually observed on the leaderboard are named; a
+        # missing or ambiguous row is said so, never presented as compared.
+        parts = []
+        for mid, level in ((cur, current_effort), (cand, option_effort)):
+            parts.append("%s '%s'" % (mid, eff[mid]) if eff.get(mid) else
+                         "%s: no usable row at this route's level '%s'" % (mid, level))
+        text = "rows observed on %s's leaderboard (effort stated per row): %s" % (e["provider"], "; ".join(parts))
+        if e.get("setup_matches"):
+            return text + "; same levels as this route ('%s' -> '%s')" % (current_effort, option_effort)
+        return text + " — nothing is compared for this route (context only, not a reason to offer this option)"
     if not any(eff.values()):
         return ("reasoning effort and harness not stated by %s (unknown) — context only, not a reason to offer "
                 "this option" % e["provider"])
-    text = "compared at %s '%s' vs %s '%s' as stated by %s" % (
-        cur, eff.get(cur) or "not stated", cand, eff.get(cand) or "not stated", e["provider"])
+    stated = "per result row" if e.get("source_kind") == "board" else "per column"
+    text = "compared at %s '%s' vs %s '%s' as stated by %s (%s)" % (
+        cur, eff.get(cur) or "not stated", cand, eff.get(cand) or "not stated", e["provider"], stated)
     if e.get("setup_matches"):
-        return text + "; same levels as this route ('%s' -> '%s'); harness per publisher" % (
-            current_effort, option_effort)
+        return text + "; same levels as this route ('%s' -> '%s')" % (current_effort, option_effort)
     return text + ("; this route uses '%s' -> '%s' — setup differs, so these scores are context only (not a reason "
                    "to offer this option) and may not reflect your route" % (current_effort, option_effort))
 
@@ -3581,57 +3629,134 @@ def _bench_notes(bench, indent):
     if bench.get("providers_disagree"):
         out += _wrap("note: ", "the aggregators' own composite scores disagree for this pair (conflict disclosed; "
                                "neither is treated as primary)", indent=indent, style="yellow")
+    if bench.get("conflicts"):
+        out += _wrap("note: ", "sources report different values for the same underlying run (%s) — conflicted, "
+                               "not counted" % ", ".join(_safe_text(c, 80) for c in bench["conflicts"]),
+                     indent=indent, style="yellow")
     out += _wrap("caution: ", "third-party data, not official and not your account, plan, harness or effort; not "
                               "proof of quality (see Caution below)", indent=indent, style="yellow")
     return out
 
 
+def _counted_text(x, cur, cand):
+    label = _safe_text(x["label"], 80)
+    if x.get("publisher") and x["publisher"] not in label:
+        label += " [%s]" % _safe_text(x["publisher"], 60)
+    dates = x.get("result_dates") or [None, None]
+    return "%s: current %s %s · option %s %s (results dated %s / %s; %s)" % (
+        label, cur, _score(x["current"], x["unit"]), cand, _score(x["candidate"], x["unit"]),
+        _safe_text(dates[0] or "not stated", 20), _safe_text(dates[1] or "not stated", 20),
+        "higher for the option" if x["direction"] > 0 else ("higher for the current model" if x["direction"] < 0
+                                                            else "equal"))
+
+
+def _verdict_lines(bench, cur, cand, indent):
+    """What COUNTS for this route (the only part that can make an option
+    visible or drafted) — said first, with the role caveat."""
+    route = bench.get("route") or "this route"
+    verdict = bench.get("verdict") or "none"
+    counted = bench.get("counted") or []
+    if not counted:
+        text = ("nothing counts for the %s route (counted = a fresh, role-relevant benchmark at its exact reasoning "
+                "levels as stated by the source, results dated within %s days); every score below is context only"
+                % (route, _result_age_cap_text()))
+    else:
+        text = "%s for the %s route — %s" % (
+            {"favours": "favours the option", "adverse": "favours the CURRENT model (tradeoff)",
+             "mixed": "points both ways (tradeoff)", "none": "no difference"}.get(verdict, verdict), route,
+            " | ".join(_counted_text(x, cur, cand) for x in counted))
+    if bench.get("role_note"):
+        text += "; " + bench["role_note"]
+    return _wrap("counted: ", text, indent=indent,
+                 style="boldyellow" if verdict in ("adverse", "mixed") else "boldmagenta")
+
+
+def _research_lines(bench, cur, cand, indent):
+    """Bundled citation-only research for this exact pair: never fetched,
+    never refreshed, never counted — publication date and age as published."""
+    out = []
+    for r in bench.get("research") or []:
+        eff = r["efforts"]
+        out += _wrap("research: ", "%s — %s: current %s %s · option %s %s at %s '%s' vs %s '%s' (%s); evaluator: %s "
+                                   "— %s; published %s (%s), bundled after review on %s; %s; %s · %s" % (
+                                       _safe_text(r["source"], 120), _safe_text(r["benchmark"], 80), cur,
+                                       _score(r["current"], r["unit"]), cand, _score(r["candidate"], r["unit"]),
+                                       cur, _safe_text(eff.get(cur) or "not stated", 20), cand,
+                                       _safe_text(eff.get(cand) or "not stated", 20),
+                                       "same levels as this route" if r["setup_matches"] else
+                                       "NOT this route's levels", _safe_text(r["evaluator"], 200),
+                                       "independent" if r["independent"] else "vendor-reported, NOT independent",
+                                       _safe_text(r["published_on"], 20),
+                                       ("%d days old" % r["age_days"]) if r["age_days"] is not None else "age unknown",
+                                       _safe_text(r["reviewed_on"], 20), _safe_text(r["setup"], 200),
+                                       _safe_text(r["relevance"], 240) + "; " + _safe_text(r["not_counted"], 200),
+                                       _safe_text(r["page"], 300)),
+                     indent=indent, style="magenta")
+    return out
+
+
+def _metric_line(x, cur, cand):
+    label = _safe_text(x["label"], 80)
+    if x["publisher"] and x["publisher"] not in label:
+        label += " [%s]" % _safe_text(x["publisher"], 60)
+    if x["kind"] == "composite":
+        label += " (aggregator's own scale)"
+    text = "%s: current %s %s · option %s %s" % (label, cur, _score(x["current"], x["unit"]), cand,
+                                                _score(x["candidate"], x["unit"]))
+    dates = x.get("result_dates") or [None, None]
+    if any(dates):
+        text += " (results dated %s / %s)" % (_safe_text(dates[0] or "not stated", 20),
+                                              _safe_text(dates[1] or "not stated", 20))
+    if x.get("counted"):
+        text += " — COUNTED for this route (%s)" % _safe_text(x.get("relevance") or "", 240)
+    else:
+        text += " — context only: %s" % _safe_text(x.get("not_counted") or x.get("why_not") or "not counted", 240)
+    return text
+
+
 def _bench_lines(alt, current_effort, shown, indent, limit=3):
-    """Third-party evidence for one option: the DIRECTED pair current ->
-    option only, as reported, with this route's setup note, both directions
-    of a mixed result, every disclosure and the caution."""
-    bench = alt.get("benchmark") or {"fresh": [], "stale": []}
+    """Third-party evidence for one option: what COUNTS for this route
+    first, then every source for the DIRECTED pair current -> option as
+    reported (provenance, dates, measured setup, role relevance and why each
+    metric counts or is context only), both directions of a mixed result,
+    bundled citations, every disclosure and the caution."""
+    bench = alt.get("benchmark") or _empty_benchmark_comparison()
     cur, cand = alt["current_model"], alt["model"]
     option_effort = alt["values"]["reasoning_effort"]
-    key = (cur, cand)  # directed: a reversed pair is never a "same comparison"
-    out = []
+    key = (cur, cand, current_effort, option_effort)  # directed, at these levels
+    out = _verdict_lines(bench, cur, cand, indent)
     if not bench["fresh"]:
         if bench["stale"]:
             ages = ", ".join(fmt_age(e["age"]) for e in bench["stale"])
             out += _wrap("third-party: ", "only a stale/future-dated copy exists (fetched %s ago) — reference only, "
                                           "never used; see the details view" % ages, indent=indent, style="magenta")
         else:
-            out += _wrap("third-party: ", "no reviewed comparison for this exact pair (coverage is limited — this "
-                                          "is not evidence either way)", indent=indent, style="dim")
-        return out
+            out += _wrap("third-party: ", "no reviewed live source for this exact pair at these levels (coverage is "
+                                          "limited — this is not evidence either way)", indent=indent, style="dim")
+        return out + _research_lines(bench, cur, cand, indent)
     if key in shown and limit is not None:
-        out += _wrap("third-party: ", "same comparison, same direction (current %s -> option %s) as option #%d "
-                                      "above; for this route: %s" % (
+        out += _wrap("third-party: ", "same sources, same direction and levels (current %s -> option %s) as option "
+                                      "#%d above; for this route: %s" % (
                                           cur, cand, shown[key], " | ".join(
                                               _setup_text(e, cur, cand, current_effort, option_effort)
                                               for e in bench["fresh"])),
                      indent=indent, style="magenta")
-        return out + _bench_notes(bench, indent)
+        return out + _research_lines(bench, cur, cand, indent) + _bench_notes(bench, indent)
     shown.setdefault(key, alt.get("n"))
     for e in bench["fresh"]:
-        head = "%s (aggregator; page updated %s; fetched %s ago; %s) %s" % (
-            e["provider"], _safe_text(e["updated_on"] or "date not stated", 40), fmt_age(e["age"]),
+        head = "%s (aggregator; %s %s; fetched %s ago; %s) %s" % (
+            e["provider"], "data as of" if e.get("source_kind") == "board" else "page updated",
+            _safe_text(e["updated_on"] or "date not stated", 40), fmt_age(e["age"]),
             _setup_text(e, cur, cand, current_effort, option_effort), _safe_text(e["page"], 300))
         out += _wrap("third-party: ", head, indent=indent, style="boldmagenta")
-        comparable = [x for x in e["metrics"] if x["comparable"]]
+        out += _wrap("measured: ", _safe_text(e.get("setup") or e.get("limits") or "not stated", 600),
+                     indent=indent + "  ", body_style="dim")
+        counted = [x for x in e["metrics"] if x.get("counted")]
+        comparable = [x for x in e["metrics"] if x["comparable"] and not x.get("counted")]
         others = [x for x in e["metrics"] if not x["comparable"]]
-        listed = comparable if limit is None else _pick_metrics(comparable, limit)
+        listed = counted + (comparable if limit is None else _pick_metrics(comparable, max(0, limit - len(counted))))
         for x in listed + (others if limit is None else []):
-            label = _safe_text(x["label"], 80)
-            if x["publisher"] and x["publisher"] not in label:
-                label += " [%s]" % _safe_text(x["publisher"], 60)
-            if x["kind"] == "composite":
-                label += " (aggregator's own scale)"
-            text = "%s: current %s %s · option %s %s" % (label, cur, _score(x["current"], x["unit"]), cand,
-                                                        _score(x["candidate"], x["unit"]))
-            if not x["comparable"]:
-                text += " — not comparable: %s" % x["why_not"]
-            out += _wrap("- ", text, indent=indent + "  ", hang=2)
+            out += _wrap("- ", _metric_line(x, cur, cand), indent=indent + "  ", hang=2)
         hidden = [x for x in comparable if not any(x is y for y in listed)]
         n_other = len(others) if limit is not None else 0
         if hidden or n_other:
@@ -3639,9 +3764,25 @@ def _bench_lines(alt, current_effort, shown, indent, limit=3):
                       ("%d higher for the option" % sum(_direction(x) > 0 for x in hidden)),
                       ("%d equal" % sum(_direction(x) == 0 for x in hidden)),
                       ("%d not comparable" % n_other)]
-            out += _wrap("", "+%d more metric(s) not shown here (%s) — see the details view" % (
+            out += _wrap("", "+%d more context-only metric(s) not shown here (%s) — see the details view" % (
                 len(hidden) + n_other, ", ".join(counts)), indent=indent + "  ", body_style="dim")
-    return out + _bench_notes(bench, indent)
+    return out + _research_lines(bench, cur, cand, indent) + _bench_notes(bench, indent)
+
+
+def _bench_brief(bench, cur, cand, indent):
+    """Compact third-party lines for a candidate that was considered but not
+    offered: what counts for the route, how much is context only, and the
+    bundled citations for this pair."""
+    if not bench or not (bench.get("fresh") or bench.get("stale") or bench.get("research")):
+        return []
+    out = _verdict_lines(bench, cur, cand, indent)
+    context = sum(1 for e in bench.get("fresh") or [] for x in e["metrics"] if not x.get("counted"))
+    if context or bench.get("stale"):
+        out += _wrap("third-party: ", "%d context-only metric(s) from %s%s" % (
+            context, ", ".join(sorted({e["provider"] for e in bench.get("fresh") or []})) or "no fresh source",
+            "; %d stale copy(ies) (reference only)" % len(bench["stale"]) if bench.get("stale") else ""),
+            indent=indent, style="dim")
+    return out + _research_lines(bench, cur, cand, indent)
 
 
 def render_options(ctx, rows, details=False, heading=True):
@@ -3710,10 +3851,15 @@ def render_coverage(ctx):
                      % _safe_text(b.get("warning") or "not loaded", 200), indent="", style="boldmagenta")
         return out
     pair_names = sorted({" vs ".join(m for m, _n in st["pair"]["models"]) for st in b["pairs"].values()})
-    providers = sorted({st["provider"]["label"] for st in b["pairs"].values()})
-    out += _wrap("Third-party coverage: ", "%d reviewed public page(s) from %s for %d model pair(s) only (%s) — NOT "
-                                           "comprehensive; every other pair simply has no third-party evidence here."
-                 % (len(b["pairs"]), ", ".join(providers), len(pair_names), "; ".join(pair_names)),
+    boards = b.get("boards") or {}
+    providers = sorted({st["provider"]["label"] for st in list(b["pairs"].values()) + list(boards.values())})
+    board_text = "; plus %d leaderboard page(s) (%s) for %s at each stated reasoning effort" % (
+        len(boards), ", ".join(sorted(_safe_text(st["board"]["metric"][1], 60) for st in boards.values())),
+        ", ".join(sorted({m[0] for st in boards.values() for m in st["board"]["models"]}))) if boards else ""
+    out += _wrap("Third-party coverage: ", "%d reviewed public comparison page(s) from %s for %d model pair(s) only "
+                                           "(%s)%s — NOT comprehensive; every other pair simply has no third-party "
+                                           "evidence here." % (len(b["pairs"]), ", ".join(providers), len(pair_names),
+                                                               "; ".join(pair_names), board_text),
                  indent="", style="boldmagenta")
     out += _wrap("Caution: ", THIRD_PARTY_CAUTION[0].upper() + THIRD_PARTY_CAUTION[1:], indent="", style="boldyellow")
     for pid in sorted(b["pairs"]):
@@ -3726,6 +3872,16 @@ def render_coverage(ctx):
         out += _wrap("source: ", "%s %s — %s — %s" % (
             st["provider"]["label"], " vs ".join(m for m, _n in st["pair"]["models"]), state,
             _safe_text(st["pair"]["page"], 300)), indent="  ", style="dim")
+    for bid in sorted(b.get("boards") or {}):
+        st = b["boards"][bid]
+        rec = st["record"]
+        state = st["status"] + (" (fetched %s ago, data as of %s; each result carries its own date)" % (
+            fmt_age(st["age"]), _safe_text(rec["updated_on"] or "not stated", 40)) if rec else "")
+        if st["note"].startswith("REFRESH FAILED"):
+            state += "; " + _safe_text(st["note"], 200)
+        out += _wrap("source: ", "%s leaderboard %s — %s — %s" % (
+            st["provider"]["label"], _safe_text(st["board"]["metric"][1], 60), state,
+            _safe_text(st["board"]["page"], 300)), indent="  ", style="dim")
     return out
 
 
@@ -3872,7 +4028,78 @@ def render_benchmark_details(ctx):
                 (" — " + "; ".join(flags)) if flags else ""), indent="    ", hang=2)
         for note in rec["notes"]:
             out += _wrap("note: ", _safe_text(note, 240), indent="    ")
+    out += _render_board_details(b)
+    out += _render_policy_details()
     out += _wrap("Caution: ", THIRD_PARTY_CAUTION[0].upper() + THIRD_PARTY_CAUTION[1:], indent="", style="boldyellow")
+    return out
+
+
+def _render_board_details(b):
+    """Every reviewed leaderboard: identity, freshness, provenance, the
+    measured setup and every registered model's rows exactly as parsed."""
+    out = []
+    for bid in sorted(b.get("boards") or {}):
+        st = b["boards"][bid]
+        board, rec = st["board"], st["record"]
+        out += _wrap("", "%s leaderboard — %s · %s" % (st["provider"]["label"], _safe_text(board["metric"][1], 60),
+                                                       _safe_text(board["page"], 300)),
+                     style=None, body_style="boldmagenta")
+        out += _wrap("status: ", "%s; %s%s" % (st["status"], _safe_text(st["note"], 200),
+                                               ("; last error: " + _safe_text(st["last_error"], 200))
+                                               if st["last_error"] else ""), indent="    ")
+        out += _wrap("evaluator: ", _safe_text(board["evaluator"], 300), indent="    ")
+        out += _wrap("measured: ", _safe_text(board["setup"], 600), indent="    ")
+        if rec is None:
+            continue
+        prov = "GET %s · fetched %s (%s ago) · data as of %s · sha256 %s · parser v%s (%s)" % (
+            _safe_text(rec["url"], 300), _safe_text(rec["fetched_at"], 40), fmt_age(st["age"]),
+            _safe_text(rec["updated_on"] or "not stated", 40), _safe_text(rec["content_sha256"], 64)[:16],
+            _safe_text(rec["parser_version"], 10), _safe_text(rec["layout"], 60))
+        out += _wrap("provenance: ", prov, indent="    ")
+        for model_id, _name, _slug, _dev in board["models"]:
+            slot = rec["results"].get(model_id) or {}
+            vals = ["%s %s (result dated %s)" % (eff, "unknown (listed twice)" if v["conflict"]
+                                                 else _score(v["value"], board["metric"][3]),
+                                                 _safe_text(v["published_on"] or "not stated", 20))
+                    for eff, v in sorted(slot.items(), key=lambda kv: EFFORTS.index(kv[0]))]
+            out += _wrap("- ", "%s: %s" % (model_id, "; ".join(vals) or "no row among the rows shown on the page"),
+                         indent="    ", hang=2)
+        for note in rec["notes"]:
+            out += _wrap("note: ", _safe_text(note, 240), indent="    ")
+    return out
+
+
+def _render_policy_details():
+    """The counting policy, the role-relevance table and the bundled
+    citations (from the module's reviewed registry)."""
+    module = BENCHMARK_MODULE
+    if module is None or not hasattr(module, "FAMILIES"):
+        return []
+    out = ["", sty("bold", "Which third-party results count (policy v%s):" % module.BENCHMARK_POLICY_VERSION)]
+    out += _wrap("", "a result counts toward OFFERING an option (never choosing it) only when: the copy is fresh "
+                     "(retrieved < 24 h ago); the benchmark measures the route's role (below; aggregator composites "
+                     "never count); both values exist, on the same row of the same source (same benchmark version, "
+                     "not estimated, not duplicated, not measured at another effort); the source states both models' "
+                     "reasoning effort and it equals the route's levels; the evaluator is named; both results carry a "
+                     "stated result date that is not in the future and at most %d days old (a page's own 'updated' "
+                     "date is never used as a result date). The same underlying run republished by several sources "
+                     "counts once; different values for it count for nothing. The option is favoured only when at "
+                     "least one counted run is higher for it and none is lower; mixed and adverse results are shown "
+                     "as tradeoffs." % module.RESULT_MAX_AGE_DAYS, indent="    ")
+    for fam, spec in sorted(module.FAMILIES.items()):
+        out += _wrap("- ", "%s (%s): counts for %s" % (fam, spec["measures"], ", ".join(spec["roles"])),
+                     indent="    ", hang=2)
+    for route, note in sorted(module.ROLE_NOTES.items()):
+        out += _wrap("- ", "%s: %s" % (route, note), indent="    ", hang=2)
+    for r in getattr(module, "RESEARCH", ()):
+        vals = ", ".join("%s %s" % (m, _score(v, r["unit"])) for m, v in r["values"])
+        effs = ", ".join("%s '%s'" % (m, e) for m, e in r["efforts"])
+        out += _wrap("citation: ", "%s — %s: %s at %s; evaluator: %s (%s); published %s, bundled after review on %s "
+                                   "(never fetched, never refreshed, never counted); %s · %s" % (
+                                       r["source"], r["benchmark"], vals, effs, r["evaluator"],
+                                       "independent" if r["independent"] else "vendor-reported, NOT independent",
+                                       r["published_on"], r["reviewed_on"], r["setup"], r["page"]),
+                     indent="    ", style="magenta")
     return out
 
 
@@ -3991,6 +4218,7 @@ def render_proposal(ctx, rows, unassessed, new_models):
                 item["status"], item["model"], _money(item["cost"]),
                 (", " + _delta_text(item["cost"], row.get("current_cost"))) if item["cost"] is not None
                 and row.get("current_cost") else "", (" — " + text) if text else ""))
+            out += _bench_brief(item.get("benchmark"), row["current"]["model"], item["model"], "          ")
         if row["other_area_count"]:
             out.append("      %d other model(s) have a different or no official task area for this route (listed under "
                        "'All models')" % row["other_area_count"])
@@ -4309,18 +4537,21 @@ def draft_evidence_text(alt):
     kind, higher, lower = draft_evidence(alt)
     bench = alt.get("benchmark") or {}
     if kind == "none":
-        text = "no fresh comparable third-party metric at this route's exact levels separates the two models"
-        if any(not e.get("setup_matches") for e in bench.get("fresh") or []):
-            text += " (pages measured at another or unstated effort are context only)"
+        text = ("no counted third-party result separates the two models (counted = a fresh, role-relevant "
+                "benchmark at this route's exact levels, dated within %s days)" % _result_age_cap_text())
+        if bench.get("fresh") or bench.get("research"):
+            text += "; the scores shown are context only"
+        if bench.get("role_note"):
+            text += "; " + bench["role_note"]
         return text
     if kind == "favours":
-        return ("fresh third-party metrics at this route's exact levels: %d higher for it, none lower (reference only, "
+        return ("counted third-party results for this route: %d run(s) higher for it, none lower (reference only, "
                 "not proof of quality)" % higher)
     if kind == "adverse":
-        return ("TRADEOFF — fresh third-party metrics at this route's exact levels: %d higher for the CURRENT model, "
+        return ("TRADEOFF — counted third-party results for this route: %d run(s) higher for the CURRENT model, "
                 "none for it" % lower)
-    return ("TRADEOFF — fresh third-party metrics at this route's exact levels point both ways (%d higher for it, %d "
-            "higher for the current model%s)" % (higher, lower, "; the aggregators' composites disagree"
+    return ("TRADEOFF — counted third-party results for this route point both ways (%d run(s) higher for it, %d "
+            "higher for the current model%s)" % (higher, lower, "; the aggregators' composites also disagree"
                                                  if bench.get("providers_disagree") else ""))
 
 
@@ -4329,15 +4560,16 @@ def draft_basis_text(alt, basis):
     if basis == "alignment":
         return alternative_why(alt)
     if basis == "benchmark":
-        return ("the only option that fresh reviewed third-party metrics at this route's exact reasoning levels score "
-                "higher (%d metric(s)) and lower on none — reference only, not proof of quality; %s"
-                % (draft_evidence(alt)[1], _delta_text(alt["cost"], alt["current_cost"])))
+        return ("the only option that counted third-party results for this route (role-relevant benchmark, this "
+                "route's exact reasoning levels, dated within %s days) score higher (%d run(s)) and lower on none — "
+                "reference only, not proof of quality; %s"
+                % (_result_age_cap_text(), draft_evidence(alt)[1], _delta_text(alt["cost"], alt["current_cost"])))
     if basis == "official":
-        return ("documented official differentiator at the SAME official price (no comparable third-party metric "
+        return ("documented official differentiator at the SAME official price (no counted third-party result "
                 "separates the models): " + "; ".join(alt["differentiators"]))
     if basis == "savings":
-        return ((alt["saving_text"] or "cheaper") + " — a price fact only, NOT a quality claim (no comparable "
-                "third-party metric separates the models)")
+        return ((alt["saving_text"] or "cheaper") + " — a price fact only, NOT a quality claim (no counted "
+                "third-party result separates the models)")
     text = "your pick from o: " + alternative_why(alt)
     if draft_evidence(alt)[0] in ("adverse", "mixed"):
         text += "; " + draft_evidence_text(alt)
@@ -4349,7 +4581,8 @@ def _not_drafted_text(alt):
     if kind in ("adverse", "mixed"):
         return "never drafted automatically: tradeoff (see third-party)"
     if kind == "favours":
-        return "not drafted: several options have favourable third-party metrics — no automatic ranking between them"
+        return ("not drafted: several options have favourable counted third-party results — no automatic ranking "
+                "between them")
     if "official" in alt["bases"] and "saving" not in alt["bases"]:
         return "not drafted: its documented advantage comes at a different official price"
     return "not drafted automatically"
@@ -4503,14 +4736,16 @@ def render_draft_notes(ctx, rows, draft, by_route):
 
 def render_draft_legend():
     return [""] + _wrap("Basis: ", "Alignment = the same model back at the route's shipped effort/context · Benchmark "
-                                   "= the only option fresh third-party metrics at this route's exact reasoning levels "
-                                   "favour (none lower; reference only) · Documented, same price = an official "
+                                   "= the only option that counted third-party results favour (a benchmark relevant "
+                                   "to the route's role, at its exact reasoning levels, results dated within %s days; "
+                                   "none lower; reference only) · Documented, same price = an official "
                                    "documented differentiator at identical official rates · Savings (price only) = "
                                    ">= %d%% lower official price, NOT a quality claim · Your pick = chosen by you with "
                                    "o. Nothing is called best quality. $/1M = toolkit blended assumption (Default "
                                    "tier), not your bill; 'long' = long_context tier. Third-party numbers never gate "
                                    "anything; d shows every source and caution."
-                        % round(MIN_SAVING_FRACTION * 100), indent="", style="bold", body_style="dim")
+                        % (_result_age_cap_text(), round(MIN_SAVING_FRACTION * 100)), indent="", style="bold",
+                        body_style="dim")
 
 
 def render_draft_options(ctx, rows, draft, only_row=None):

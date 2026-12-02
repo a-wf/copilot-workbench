@@ -4,9 +4,11 @@ reviewed list of public third-party model comparison pages for
 copilot-model-refresh.py (copilot-s menu `p`). A library, not a command.
 
 What it does
-- GETs only the exact HTTPS URLs listed in PAIRS below (one page per model
-  pair and provider, reviewed by hand; there is no URL built from user
-  input, settings or remote content). None of your data is sent: no query
+- GETs only the exact HTTPS URLs listed in PAIRS (one comparison page per
+  model pair and provider) and BOARDS (one benchmark leaderboard page that
+  states the reasoning effort and the result date of every row) below, all
+  reviewed by hand; there is no URL built from user input, settings or
+  remote content. None of your data is sent: no query
   string, no cookies, no auth, a fixed User-Agent and Accept header (like
   any web request, the site sees your IP address and the request time).
 - Transport: the host must be the provider's fixed host; it is resolved
@@ -29,7 +31,25 @@ What it does
   from the allowlist below, names from the registry, values are numbers.
 - Cache: <COPILOT_HOME>/model-refresh/benchmark-evidence.json, reused for
   5 minutes, "fresh" for 24 hours (local policy); older copies are shown as
-  stale reference only and never used to offer anything.
+  stale reference only and never used to offer anything. "Fresh" is about
+  when WE retrieved a copy; how old a RESULT is comes only from the result
+  date the source states for it (a page's own "updated" date is never used
+  as a result date, and a re-fetch never renews a result's date).
+- RESEARCH: a tiny bundled, reviewed, citation-only list (never fetched,
+  never refreshed, never counted): shown for its model pair with its
+  publication date, age, evaluator and whether it is vendor-reported.
+
+Counting policy (BENCHMARK_POLICY_VERSION 2; see comparison()): a result
+can make an option visible ("benchmark" basis) only when it is a named
+benchmark (never an aggregator composite) RELEVANT to the route's role
+(FAMILIES), from a FRESH copy, comparable (both values, same row, not
+estimated/duplicated/measured at another effort), measured at the route's
+EXACT reasoning levels as stated by the source, and both results carry a
+stated result date no older than RESULT_MAX_AGE_DAYS (and not in the
+future). The same underlying run republished by several sources counts
+once (conflicting values for it count for nothing). The option is
+favoured only when at least one counted run is higher for it and none is
+lower; anything else is shown (mixed/adverse), never hidden.
 
 Limits (shown to the user)
 - Coverage is limited to the reviewed pairs below — NOT comprehensive.
@@ -59,6 +79,15 @@ from datetime import date, datetime, timezone
 SCHEMA_VERSION = 1
 CACHE_KIND = "copilot-toolkit-model-benchmark-evidence"
 PARSER_VERSION = 1
+# 2: malformed rows naming a registered model poison the slot(s) they name.
+# 3: the table runs to the first blank line/heading; rows missing a "|"
+#    delimiter are malformed rows, not the end of the table.
+BOARD_PARSER_VERSION = 3
+# 1 = any fresh comparable metric (any role, composites included) at stated
+# equal efforts; 2 = role-relevant named benchmarks only, result dated
+# <= RESULT_MAX_AGE_DAYS, one vote per underlying run, none contrary.
+BENCHMARK_POLICY_VERSION = 2
+RESULT_MAX_AGE_DAYS = 90
 CACHE_FILENAME = "benchmark-evidence.json"
 MIN_INTERVAL_SECONDS = 300          # reuse a copy fetched < 5 min ago
 FRESH_SECONDS = 24 * 3600           # local freshness policy
@@ -95,6 +124,7 @@ PROVIDERS = {
             ("terminal_bench_40_vals", "Terminal-Bench 4.0 (Vals)", "Vals AI", "%", "benchmark"),
             ("frontiercode_20_aa", "FrontierCode 2.0 (AA)", "Artificial Analysis", "%", "benchmark"),
             ("swe_atlas_11", "SWE Atlas v1.1", "Scale AI SEAL", "%", "benchmark"),
+            ("swe_atlas_11_tw", "SWE Atlas v1.1: Test Writing", "Scale AI SEAL", "%", "benchmark"),
             ("bl_coding_score", "Coding score", "BenchLeader", "score", "composite"),
             ("bl_agents_score", "Agents & tools score", "BenchLeader", "score", "composite"),
         ),
@@ -137,7 +167,108 @@ PAIRS = (
      "models": (("gpt-6.1-sol", "GPT-6.1 Sol"), ("gpt-6.2-sol", "GPT-6.2 Sol"))},
 )
 PAIR_BY_ID = {p["id"]: p for p in PAIRS}
-ALLOWED_URLS = frozenset(p["url"] for p in PAIRS)
+
+# ------------------------------------------------- role relevance (policy) ---
+# Benchmark families and the ONLY routes (copilot-model-refresh route keys)
+# whose work each one measures closely enough to count. Anything not listed
+# is context for that route, never a reason to offer an option. Aggregator
+# composites have no family: they mix many benchmarks (re-counting the same
+# runs) and are not role-specific, so they never count.
+FAMILIES = {
+    "frontiercode-2.0": {
+        "measures": "agentic code changes in real open-source repositories, graded on whether a maintainer would "
+                    "merge them",
+        "roles": ("coder", "coder.small_casual", "senior-coder")},
+    "swe-atlas-1.1": {
+        "measures": "software engineering in real codebases (codebase Q&A, test writing and refactoring combined)",
+        "roles": ("coder", "coder.small_casual", "senior-coder")},
+    "swe-atlas-1.1-test-writing": {
+        "measures": "writing tests for existing code in real codebases (test writing, NOT test-coverage review)",
+        "roles": ("tester",)},
+    "terminal-bench": {
+        "measures": "agentic task completion in a terminal (software, ML, science, operations, security, ...)",
+        "roles": ("task",)},
+}
+# Routes no reviewed source measures: said explicitly next to the evidence.
+ROLE_NOTES = {
+    "discovery": "no reviewed benchmark measures read-only codebase discovery; every score here is context only",
+    "planner": "no reviewed benchmark measures implementation planning; every score here is context only",
+    "reviewer": "no reviewed benchmark measures code review; coding, terminal or test-writing scores are context "
+                "only",
+    "reviewer.stronger": "no reviewed benchmark measures code review; coding, terminal or test-writing scores are "
+                         "context only",
+    "test-reviewer": "no reviewed benchmark measures test-coverage review; test-writing (SWE Atlas) and terminal "
+                     "(Terminal-Bench) scores are NOT test-review benchmarks and are context only",
+}
+# (provider, metric key) -> (family or None, underlying run). The run names
+# WHO ran WHICH version: the same run republished by several sources is
+# counted once. "unknown:" = the source does not say who ran it.
+METRIC_EVALS = {
+    ("benchleader", "terminal_bench"): ("terminal-bench", "terminal-bench:official-leaderboard"),
+    ("benchleader", "terminal_bench_40_aa"): ("terminal-bench", "artificial-analysis:terminal-bench-4.0"),
+    ("benchleader", "terminal_bench_40_vals"): ("terminal-bench", "vals-ai:terminal-bench-4.0"),
+    ("benchleader", "frontiercode_20_aa"): ("frontiercode-2.0", "artificial-analysis:frontiercode-2.0"),
+    ("benchleader", "swe_atlas_11"): ("swe-atlas-1.1", "scale-ai-seal:swe-atlas-1.1"),
+    ("benchleader", "swe_atlas_11_tw"): ("swe-atlas-1.1-test-writing", "scale-ai-seal:swe-atlas-1.1-test-writing"),
+    ("benchleader", "bl_coding_score"): (None, "benchleader:coding-score"),
+    ("benchleader", "bl_agents_score"): (None, "benchleader:agents-score"),
+    ("benchlm", "terminal_bench_41"): ("terminal-bench", "unknown:terminal-bench-4.1"),
+    ("benchlm", "terminal_bench_40"): ("terminal-bench", "unknown:terminal-bench-4.0"),
+    ("benchlm", "frontiercode_20"): ("frontiercode-2.0", "unknown:frontiercode-2.0"),
+    ("benchlm", "blm_coding_lane"): (None, "benchlm:coding-lane"),
+    ("benchlm", "blm_agentic_lane"): (None, "benchlm:agentic-lane"),
+}
+
+# Reviewed benchmark leaderboard pages: every row names the model, the
+# reasoning effort it was run at and the date the result was published, so
+# a route's EXACT levels can be matched. `models`: (GitHub Copilot model ID,
+# display name, page slug, developer) — only these rows are ever read (the
+# same model identities as the reviewed comparison pages above).
+BOARDS = (
+    {"id": "benchleader-board:aa-frontiercode-2.0", "provider": "benchleader",
+     "url": "https://www.benchleader.com/benchmarks/aa_frontiercode_20.md",
+     "page": "https://www.benchleader.com/benchmarks/aa_frontiercode_20",
+     "layout": "benchleader-board-md-v1",
+     "title": "FrontierCode 2.0 (AA) leaderboard",
+     "publisher_line": ("**Published by**: "
+                        "[Artificial Analysis](https://artificialanalysis.ai/evaluations/frontiercode-2-0)"),
+     "metric": ("frontiercode_20_aa_board", "FrontierCode 2.0", "Artificial Analysis", "%", "benchmark"),
+     "family": "frontiercode-2.0", "run": "artificial-analysis:frontiercode-2.0",
+     "evaluator": "Artificial Analysis (states that it runs every evaluation independently); results republished "
+                  "by BenchLeader, which records each result's publication date",
+     "setup": "Artificial Analysis' FrontierCode-AA 2.0: all 132 private tasks of Cognition's FrontierCode 2.0, "
+              "3 attempts per task with its Stirrup agent harness (up to 500 turns), task tests plus a rubric "
+              "judged by GPT-6 Luna (medium) — per artificialanalysis.ai/evaluations/frontiercode-2-0 (reviewed "
+              "2026-12-02); not the Copilot CLI harness. Scores as republished by BenchLeader (not cross-checked "
+              "against Artificial Analysis' own chart, which is not machine-readable)",
+     "models": (("claude-sonnet-5.5", "Claude Sonnet 5.5", "claude-sonnet-5-5", "Anthropic"),
+                ("gpt-6.1-terra", "GPT-6.1 Terra", "gpt-6-1-terra", "OpenAI"),
+                ("gpt-6.1-sol", "GPT-6.1 Sol", "gpt-6-1-sol", "OpenAI"),
+                ("gpt-6.2-sol", "GPT-6.2 Sol", "gpt-6-2-sol", "OpenAI"))},
+)
+BOARD_BY_ID = {b["id"]: b for b in BOARDS}
+SOURCES = tuple(PAIRS) + tuple(BOARDS)
+SOURCE_BY_ID = {s["id"]: s for s in SOURCES}
+ALLOWED_URLS = frozenset(s["url"] for s in SOURCES)
+
+# Bundled, reviewed CITATIONS (never fetched, never refreshed, NEVER counted):
+# shown next to their exact model pair for context, with their publication
+# date and age (the date is the source's, never renewed), the evaluator and
+# whether the result is vendor-reported. Values are as published.
+RESEARCH = (
+    {"id": "multiai:2026-10-27:terminal-bench-4.0-high",
+     "source": "MultiAI blog (GPT-6.1 Terra vs Claude Sonnet 5.5)",
+     "page": "https://multiai.co/blog/gpt-6-1-terra-vs-sonnet-5-5",
+     "published_on": "2026-10-27", "reviewed_on": "2026-12-02",
+     "benchmark": "Terminal-Bench 4.0", "family": "terminal-bench", "unit": "%",
+     "evaluator": "OpenAI (vendor of GPT-6.1 Terra; it also ran Claude Sonnet 5.5) — its launch charts, cited "
+                  "secondhand by MultiAI",
+     "independent": False,
+     "setup": "reasoning effort 'high' for both models as stated by MultiAI; harness, attempts and run date not "
+              "stated",
+     "efforts": (("claude-sonnet-5.5", "high"), ("gpt-6.1-terra", "high")),
+     "values": (("claude-sonnet-5.5", 43.0), ("gpt-6.1-terra", 41.8))},
+)
 
 
 class BenchmarkError(Exception):
@@ -145,24 +276,50 @@ class BenchmarkError(Exception):
 
 
 def registry_digest():
-    """Binds the reviewed registry (URLs, names, metric allowlists) and the
-    parser version: a cache written for another registry is ignored."""
-    payload = {"parser_version": PARSER_VERSION,
+    """Binds the reviewed registry (URLs, names, metric allowlists, boards,
+    bundled citations), the role-relevance table, the counting policy and
+    the parser versions: a cache written for another registry is ignored and
+    a proposal sealed under another policy is stale."""
+    payload = {"parser_version": PARSER_VERSION, "board_parser_version": BOARD_PARSER_VERSION,
+               "policy_version": BENCHMARK_POLICY_VERSION, "result_max_age_days": RESULT_MAX_AGE_DAYS,
                "providers": {k: {"host": v["host"], "layout": v["layout"], "metrics": [list(m) for m in v["metrics"]]}
                              for k, v in sorted(PROVIDERS.items())},
                "pairs": [{"id": p["id"], "provider": p["provider"], "url": p["url"], "page": p["page"],
-                          "models": [list(m) for m in p["models"]]} for p in PAIRS]}
+                          "models": [list(m) for m in p["models"]]} for p in PAIRS],
+               "boards": [{k: (list(map(list, v)) if k == "models" else (list(v) if isinstance(v, tuple) else v))
+                           for k, v in sorted(b.items())} for b in BOARDS],
+               "families": {k: {"measures": v["measures"], "roles": list(v["roles"])}
+                            for k, v in sorted(FAMILIES.items())},
+               "metric_evals": sorted([list(k) + list(v) for k, v in METRIC_EVALS.items()], key=str),
+               "research": [{k: (list(map(list, v)) if isinstance(v, tuple) else v) for k, v in sorted(r.items())}
+                            for r in RESEARCH]}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _validate_registry():
-    for p in PAIRS:
-        prov = PROVIDERS[p["provider"]]
-        for url in (p["url"], p["page"]):
+    for s in SOURCES:
+        prov = PROVIDERS[s["provider"]]
+        for url in (s["url"], s["page"]):
             if not url.startswith("https://%s/" % prov["host"]) or "?" in url or "#" in url:
                 raise BenchmarkError("registry URL %s is not a fixed https URL on %s" % (url, prov["host"]))
+    for p in PAIRS:
         if len(p["models"]) != 2 or p["models"][0][0] == p["models"][1][0]:
             raise BenchmarkError("registry pair %s must name two different models" % p["id"])
+        for spec in PROVIDERS[p["provider"]]["metrics"]:
+            if (p["provider"], spec[0]) not in METRIC_EVALS:
+                raise BenchmarkError("metric %s has no evaluation identity" % spec[0])
+    for b in BOARDS:
+        if b["family"] not in FAMILIES or len({m[0] for m in b["models"]}) != len(b["models"]):
+            raise BenchmarkError("registry board %s is malformed" % b["id"])
+    for fam, _run in METRIC_EVALS.values():
+        if fam is not None and fam not in FAMILIES:
+            raise BenchmarkError("unknown benchmark family %s" % fam)
+    for r in RESEARCH:
+        if (not r["page"].startswith("https://") or r["family"] not in FAMILIES or len(r["values"]) != 2
+                or r["independent"] is not False and r["independent"] is not True):
+            raise BenchmarkError("registry citation %s is malformed" % r["id"])
+        for day in (r["published_on"], r["reviewed_on"]):
+            date.fromisoformat(day)
 
 
 _validate_registry()
@@ -673,6 +830,147 @@ def _parse_benchlm(pair, text):
 
 _PARSERS = {"benchleader": _parse_benchleader, "benchlm": _parse_benchlm}
 
+_BOARD_MODEL_RE = re.compile(
+    r"^\[([^\[\]]{1,80})\]\(https://www\.benchleader\.com/models/([a-z0-9-]{1,80})#([a-z]{2,8})\) "
+    r"\[([^\[\]]{1,40})\]\(https://www\.benchleader\.com/models/([a-z0-9-]{1,80})#([a-z]{2,8})\) "
+    r"([A-Za-z][A-Za-z ]{0,40})$")
+_BOARD_MAX_ROWS = 400
+
+
+def _parse_board(board, text):
+    """A reviewed BenchLeader leaderboard page: identity (canonical URL,
+    exact title, exact publisher line), the 'Data as of' date and, for the
+    registered models ONLY, each row's model, stated reasoning effort,
+    score and result publication date. A registered model's row in any
+    other shape, a repeated (model, effort) row or an invalid value/date is
+    unknown (never guessed). A malformed table row that links a registered
+    model's page makes the (model, effort) slot(s) it names unknown — or,
+    when its effort cannot be identified, every result of that model — so a
+    well-formed duplicate is never silently preferred. The table ends only
+    at a blank line or heading; a row missing a "|" delimiter is such a
+    malformed row. An over-long line inside the table refuses the page.
+    Rows that link no registered model are skipped without effect."""
+    lines = _lines(text)
+    if not lines or lines[0].strip() != "---":
+        raise BenchmarkError("unrecognized layout (no front matter)")
+    try:
+        end = next(i for i in range(1, min(len(lines), 40)) if lines[i].strip() == "---")
+    except StopIteration:
+        raise BenchmarkError("unrecognized layout (front matter not closed)")
+    urls = [ln for ln in lines[1:end] if ln.startswith("url:")]
+    if len(urls) != 1 or urls[0][4:].strip().strip('"') != board["page"]:
+        raise BenchmarkError("page identity mismatch (canonical url)")
+    body = lines[end + 1:]
+    titles = [ln[2:].strip() for ln in body if ln.startswith("# ")]
+    if not titles or safe_text(titles[0], 200) != board["title"]:
+        raise BenchmarkError("page identity mismatch (title)")
+    if sum(1 for ln in body[:120] if ln.strip() == board["publisher_line"]) != 1:
+        raise BenchmarkError("page identity mismatch (publisher)")
+    updated = None
+    for ln in body[:120]:
+        m = re.match(r"^\*\*Data as of\*\*: (\d{1,2}) ([A-Za-z]{3,9}) (\d{4})$", ln.strip())
+        if m:
+            updated = _date_from(m.group(1), m.group(2), m.group(3))
+            break
+    by_slug = {slug: (mid, name, dev) for mid, name, slug, dev in board["models"]}
+    results, notes = {}, []
+    header_at = [i for i, ln in enumerate(body) if _row(ln) == ["#", "Model", "Score", "Index", "Published"]]
+    if len(header_at) != 1:
+        raise BenchmarkError("unrecognized layout (leaderboard table header)")
+    rows = 0
+    parsed = []                     # (model, effort, value, date) of well-formed rows
+    seen = {}                       # (model, effort) -> rows naming it (well-formed or not)
+    ambiguous_models = set()        # registered model named by a row whose effort is unidentifiable
+    # The table is the contiguous block of non-blank lines after its header
+    # (as in GitHub-flavoured Markdown: only a blank line or a heading ends
+    # it). Every line in that block is a row: a line missing its leading
+    # and/or trailing "|" is a MALFORMED row (it never ends the table early,
+    # so a well-formed row elsewhere cannot hide a conflicting duplicate).
+    # Text after the blank line is outside the table and never read here.
+    raw_body = text.splitlines()[end + 1:]
+    for i in range(header_at[0] + 1, len(body)):
+        if len(raw_body[i]) > MAX_LINE_CHARS:
+            # _lines() blanks over-long lines; inside the table that would
+            # silently end it, so the whole leaderboard is refused instead.
+            raise BenchmarkError("unrecognized layout (over-long leaderboard row)")
+        stripped = body[i].strip()
+        if not stripped or _heading(stripped):
+            break
+        raw = None
+        if len(stripped) > 1 and stripped.startswith("|") and stripped.endswith("|"):
+            raw = [c.strip() for c in stripped[1:-1].split("|")]
+        # The single Markdown delimiter row directly under the header is not
+        # a data row; every other line (including any further separator-like
+        # or malformed line) counts toward the row cap.
+        if i == header_at[0] + 1 and raw is not None and _is_separator(raw):
+            continue
+        rows += 1
+        if rows > _BOARD_MAX_ROWS:
+            raise BenchmarkError("unrecognized layout (too many leaderboard rows)")
+        if raw is not None and _is_separator(raw):
+            continue
+        # Only a row that links a REGISTERED model's page can affect
+        # anything; rows about other models are skipped without effect.
+        mentioned = [s for s in by_slug if "/models/%s#" % s in stripped or "/models/%s)" % s in stripped]
+        if not mentioned:
+            continue
+        cell = raw[1][:600] if raw is not None and len(raw) == 5 else ""
+        m = _BOARD_MODEL_RE.match(cell) if cell else None
+        mid, name, dev = by_slug[mentioned[0]]
+        effort = m.group(3) if m else None
+        if (m is None or len(mentioned) != 1 or m.group(2) != mentioned[0] or m.group(5) != m.group(2)
+                or m.group(6) != effort or effort not in EFFORTS or m.group(1) != name or m.group(7) != dev
+                or m.group(4) != ("no reasoning" if effort == "none" else effort)):
+            # Malformed row for a registered model: it still makes every
+            # (model, effort) it could be about ambiguous — never ignored
+            # while a well-formed row for the same slot stays usable.
+            for slug in mentioned:
+                smid = by_slug[slug][0]
+                found = set(re.findall(r"/models/%s#([a-z]{1,12})\b" % re.escape(slug), stripped[:MAX_LINE_CHARS]))
+                if found and found <= set(EFFORTS):
+                    for eff in found:
+                        seen[(smid, eff)] = seen.get((smid, eff), 0) + 2   # >1: ambiguous
+                else:
+                    ambiguous_models.add(smid)
+                notes.append("%s: a leaderboard row in an unrecognized shape — the result(s) it could be about "
+                             "are treated as unknown" % smid)
+            continue
+        seen[(mid, effort)] = seen.get((mid, effort), 0) + 1
+        number, other, problem = _value(_cell(raw[2]), "%")
+        if problem or other:
+            notes.append("%s (%s): %s — treated as unknown" % (mid, effort, problem or "measured at another effort"))
+            number = None
+        published = raw[4] if _real_date(raw[4]) else None
+        if published is None:
+            notes.append("%s (%s): result date not stated or invalid — treated as unknown" % (mid, effort))
+        parsed.append((mid, effort, number, published))
+    unknown = {"value": None, "published_on": None, "conflict": True}
+    for mid, effort, number, published in parsed:
+        slot = results.setdefault(mid, {})
+        if seen[(mid, effort)] > 1 or mid in ambiguous_models:
+            slot[effort] = dict(unknown)
+        else:
+            slot[effort] = {"value": number, "published_on": published, "conflict": False}
+    for (mid, effort), count in sorted(seen.items()):
+        if count > 1:
+            results.setdefault(mid, {})[effort] = dict(unknown)
+            notes.append("%s (%s): listed more than once or ambiguously — treated as unknown" % (mid, effort))
+    for mid in sorted(ambiguous_models):
+        notes.append("%s: a row whose reasoning effort cannot be identified — every %s result is treated as "
+                     "unknown" % (mid, mid))
+    if not any(v["value"] is not None for slot in results.values() for v in slot.values()):
+        raise BenchmarkError("no result for any reviewed model was found")
+    return {"updated_on": updated, "results": results, "notes": notes, "layout": board["layout"]}
+
+
+def parse_board(board, raw):
+    """bytes -> parsed leaderboard record body (raises BenchmarkError)."""
+    try:
+        text = bytes(raw).decode("utf-8")
+    except UnicodeError:
+        raise BenchmarkError("page is not valid UTF-8")
+    return _parse_board(board, text)
+
 
 def parse_page(pair, raw):
     """bytes -> parsed record body (raises BenchmarkError)."""
@@ -697,19 +995,33 @@ def _valid_number(v):
     return v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0 <= v <= 100)
 
 
-def validate_record(pair_id, rec):
-    """Strict structural check of one cached record (raises BenchmarkError)."""
-    pair = PAIR_BY_ID.get(pair_id)
-    if pair is None or not isinstance(rec, dict):
-        raise BenchmarkError("unknown pair %r" % pair_id)
+def _validate_board_record(board, rec):
     keys = {"url", "page", "fetched_at", "fetched_epoch", "content_sha256", "parser_version", "layout",
-            "updated_on", "efforts", "metrics", "notes"}
-    if set(rec) != keys:
+            "updated_on", "results", "notes"}
+    if not isinstance(rec, dict) or set(rec) != keys:
         raise BenchmarkError("record fields")
-    if rec["url"] != pair["url"] or rec["page"] != pair["page"] or rec["parser_version"] != PARSER_VERSION:
+    if rec["url"] != board["url"] or rec["page"] != board["page"] or rec["parser_version"] != BOARD_PARSER_VERSION:
         raise BenchmarkError("record identity")
-    if rec["layout"] != PROVIDERS[pair["provider"]]["layout"]:
+    if rec["layout"] != board["layout"]:
         raise BenchmarkError("record layout")
+    _validate_provenance(rec)
+    allowed = {m[0] for m in board["models"]}
+    if not isinstance(rec["results"], dict) or not set(rec["results"]) <= allowed:
+        raise BenchmarkError("record results")
+    for slot in rec["results"].values():
+        if not isinstance(slot, dict) or not set(slot) <= set(EFFORTS):
+            raise BenchmarkError("record results")
+        for v in slot.values():
+            if (not isinstance(v, dict) or set(v) != {"value", "published_on", "conflict"}
+                    or not _valid_number(v["value"]) or not isinstance(v["conflict"], bool)
+                    or (v["published_on"] is not None and not _real_date(v["published_on"]))
+                    or (v["conflict"] and (v["value"] is not None or v["published_on"] is not None))):
+                raise BenchmarkError("record result value")
+    _validate_notes(rec)
+    return rec
+
+
+def _validate_provenance(rec):
     epoch = rec["fetched_epoch"]
     if (not isinstance(epoch, (int, float)) or isinstance(epoch, bool) or epoch != epoch
             or not 0 < epoch < 32503680000 or not isinstance(rec["content_sha256"], str)
@@ -721,6 +1033,30 @@ def validate_record(pair_id, rec):
         raise BenchmarkError("record fetch time")
     if rec["updated_on"] is not None and not _real_date(rec["updated_on"]):
         raise BenchmarkError("record date")
+
+
+def _validate_notes(rec):
+    if not isinstance(rec["notes"], list) or len(rec["notes"]) > 50 or not all(
+            isinstance(n, str) and len(n) <= 300 and n == safe_text(n, 300) for n in rec["notes"]):
+        raise BenchmarkError("record notes")  # only ever written sanitized; anything else is forged
+
+
+def validate_record(pair_id, rec):
+    """Strict structural check of one cached record (raises BenchmarkError)."""
+    if pair_id in BOARD_BY_ID:
+        return _validate_board_record(BOARD_BY_ID[pair_id], rec)
+    pair = PAIR_BY_ID.get(pair_id)
+    if pair is None or not isinstance(rec, dict):
+        raise BenchmarkError("unknown pair %r" % pair_id)
+    keys = {"url", "page", "fetched_at", "fetched_epoch", "content_sha256", "parser_version", "layout",
+            "updated_on", "efforts", "metrics", "notes"}
+    if set(rec) != keys:
+        raise BenchmarkError("record fields")
+    if rec["url"] != pair["url"] or rec["page"] != pair["page"] or rec["parser_version"] != PARSER_VERSION:
+        raise BenchmarkError("record identity")
+    if rec["layout"] != PROVIDERS[pair["provider"]]["layout"]:
+        raise BenchmarkError("record layout")
+    _validate_provenance(rec)
     model_ids = {m for m, _n in pair["models"]}
     if not isinstance(rec["efforts"], dict) or set(rec["efforts"]) != model_ids or not all(
             e is None or e in EFFORTS for e in rec["efforts"].values()):
@@ -743,9 +1079,7 @@ def validate_record(pair_id, rec):
             if (not isinstance(v, dict) or set(v) != {"value", "other_effort"} or not _valid_number(v["value"])
                     or not isinstance(v["other_effort"], bool)):
                 raise BenchmarkError("record metric value %r" % key)
-    if not isinstance(rec["notes"], list) or len(rec["notes"]) > 50 or not all(
-            isinstance(n, str) and len(n) <= 300 and n == safe_text(n, 300) for n in rec["notes"]):
-        raise BenchmarkError("record notes")  # only ever written sanitized; anything else is forged
+    _validate_notes(rec)
     return rec
 
 
@@ -803,7 +1137,7 @@ def read_cache(path):
         for pid, rec in doc["records"].items():
             records[pid] = validate_record(pid, rec)
         for pid, att in doc["attempts"].items():
-            if pid in PAIR_BY_ID and isinstance(att, dict):
+            if pid in SOURCE_BY_ID and isinstance(att, dict):
                 err, at = att.get("last_error"), att.get("last_attempt_at")
                 attempts[pid] = {"last_attempt_at": safe_text(at, 40) if isinstance(at, str) else None,
                                  "last_error": safe_text(err, 200) if isinstance(err, str) else None}
@@ -852,8 +1186,9 @@ def refresh(path, now, fetch, disabled_reason=None, fetcher=None):
     notes, changed = {}, False
     deadline = time.monotonic() + DEADLINE_SECONDS
     transport = fetcher or default_fetch
-    for pair in PAIRS:
+    for pair in SOURCES:
         pid = pair["id"]
+        is_board = pid in BOARD_BY_ID
         rec = cache["records"].get(pid)
         if not fetch:
             notes[pid] = disabled_reason or "cache only (no network)"
@@ -869,12 +1204,16 @@ def refresh(path, now, fetch, disabled_reason=None, fetcher=None):
             raw = transport(pair["url"], TIMEOUT_SECONDS, MAX_BYTES, deadline)
             if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_BYTES:
                 raise BenchmarkError("transport returned no bytes or too many")
-            parsed = parse_page(pair, raw)
+            parsed = parse_board(pair, raw) if is_board else parse_page(pair, raw)
             new = {"url": pair["url"], "page": pair["page"], "fetched_at": _now_iso(now),
                    "fetched_epoch": float(now), "content_sha256": hashlib.sha256(bytes(raw)).hexdigest(),
-                   "parser_version": PARSER_VERSION, "layout": parsed["layout"], "updated_on": parsed["updated_on"],
-                   "efforts": parsed["efforts"], "metrics": parsed["metrics"],
+                   "parser_version": BOARD_PARSER_VERSION if is_board else PARSER_VERSION,
+                   "layout": parsed["layout"], "updated_on": parsed["updated_on"],
                    "notes": [safe_text(n, 300) for n in parsed["notes"][:50]]}
+            if is_board:
+                new["results"] = parsed["results"]
+            else:
+                new["efforts"], new["metrics"] = parsed["efforts"], parsed["metrics"]
             cache["records"][pid] = validate_record(pid, json.loads(json.dumps(new)))
             cache["attempts"][pid] = {"last_attempt_at": _now_iso(now), "last_error": None}
             notes[pid] = "refreshed now"
@@ -893,95 +1232,333 @@ def refresh(path, now, fetch, disabled_reason=None, fetcher=None):
     return context(cache, now, notes, warning)
 
 
+def _status(rec, now):
+    if rec is None:
+        return "missing", None
+    age = now - rec["fetched_epoch"]
+    return ("future" if age < 0 else ("stale" if age > FRESH_SECONDS else "fresh")), age
+
+
 def context(cache, now, notes=None, warning=None):
     notes = notes or {}
-    pairs = {}
-    for pair in PAIRS:
-        pid = pair["id"]
+    pairs, boards = {}, {}
+    for src in SOURCES:
+        pid = src["id"]
         rec = cache["records"].get(pid)
-        if rec is None:
-            status, age = "missing", None
+        status, age = _status(rec, now)
+        st = {"provider": PROVIDERS[src["provider"]], "record": rec, "status": status, "age": age,
+              "note": notes.get(pid) or "cache only (no network)",
+              "last_error": cache["attempts"].get(pid, {}).get("last_error")}
+        if pid in BOARD_BY_ID:
+            st["board"] = src
+            boards[pid] = st
         else:
-            age = now - rec["fetched_epoch"]
-            status = "future" if age < 0 else ("stale" if age > FRESH_SECONDS else "fresh")
-        pairs[pid] = {"pair": pair, "provider": PROVIDERS[pair["provider"]], "record": rec, "status": status,
-                      "age": age, "note": notes.get(pid) or "cache only (no network)",
-                      "last_error": cache["attempts"].get(pid, {}).get("last_error")}
+            st["pair"] = src
+            pairs[pid] = st
     payload = {"registry": registry_digest(),
                "pairs": [[pid, s["status"], _canonical_sha256(s["record"]) if s["record"] else None]
-                         for pid, s in sorted(pairs.items())]}
-    return {"pairs": pairs, "warning": warning, "available": True,
+                         for pid, s in sorted(pairs.items())],
+               "boards": [[pid, s["status"], _canonical_sha256(s["record"]) if s["record"] else None]
+                          for pid, s in sorted(boards.items())]}
+    return {"pairs": pairs, "boards": boards, "warning": warning, "available": True,
+            "today": datetime.fromtimestamp(now, timezone.utc).date().isoformat(),
+            "policy": BENCHMARK_POLICY_VERSION,
             "digest": hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()}
 
 
 def unavailable_context(reason):
     """Context used when this module cannot be loaded or used at all."""
     reason = safe_text(reason, 200)
-    return {"pairs": {}, "warning": reason, "available": False,
+    return {"pairs": {}, "boards": {}, "warning": reason, "available": False, "policy": BENCHMARK_POLICY_VERSION,
             "digest": hashlib.sha256(("unavailable:" + reason).encode("utf-8")).hexdigest()}
 
 
 # ------------------------------------------------------------ comparison ---
 
-def comparison(bctx, current, candidate, current_effort=None, candidate_effort=None):
-    """Evidence for the exact pair (current model, candidate) from every
-    reviewed source: {"fresh": [entry], "stale": [entry], "supports": bool,
-    "mixed": bool, "providers_disagree": bool}.
-    An entry lists each allowlisted metric with both values as published.
-    A metric is `comparable` only when both values exist, neither was
-    measured at another effort setting, the row is not duplicated and the
-    aggregator does not mark it as estimated. An entry's `setup_matches`
-    is True only when the page STATES the reasoning effort of both columns
-    and they equal the route's levels (current_effort for the current
-    model, candidate_effort for the candidate); an unstated or different
-    effort is context only. `supports` = a comparable metric in a FRESH
-    entry whose setup matches reports a higher value for the candidate
-    (other metrics may favour the current model) — used only to OFFER an
-    option, never to choose one."""
-    out = {"fresh": [], "stale": [], "supports": False, "mixed": False, "providers_disagree": False}
-    if not bctx or not bctx.get("available"):
-        return out
-    want = {current, candidate}
-    for pid in sorted(bctx["pairs"]):
-        st = bctx["pairs"][pid]
-        pair, rec = st["pair"], st["record"]
-        if {m for m, _n in pair["models"]} != want or rec is None:
+def empty_comparison(route=None):
+    return {"fresh": [], "stale": [], "research": [], "supports": False, "verdict": "none", "higher": 0,
+            "lower": 0, "counted": [], "conflicts": [], "mixed": False, "providers_disagree": False,
+            "route": route, "role_note": ROLE_NOTES.get(route), "policy_version": BENCHMARK_POLICY_VERSION}
+
+
+def _as_date(value):
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if _real_date(value):
+        return date.fromisoformat(value)
+    return None
+
+
+def relevance(family, route):
+    """(relevant, text): whether a benchmark family measures the work of
+    the route (copilot-model-refresh route key) — FAMILIES is the only
+    source; everything else is context."""
+    if family is None:
+        return False, ("an aggregator's own composite of many benchmarks: not role-specific and it would re-count "
+                       "the same runs — never counted")
+    fam = FAMILIES[family]
+    if route is None:
+        return False, "measures %s; no route given — context only" % fam["measures"]
+    if route in fam["roles"]:
+        return True, "relevant to the %s route: measures %s" % (route, fam["measures"])
+    return False, "measures %s — not a measure of the %s route's work (context only)" % (fam["measures"], route)
+
+
+def result_age_problem(dates, today):
+    """None when every result date is stated, not in the future and at most
+    RESULT_MAX_AGE_DAYS old; else why the result cannot count."""
+    if today is None:
+        return "today's date is unknown, so the result age cannot be checked"
+    if not dates or any(d is None for d in dates):
+        return ("result date not stated by the source (a page's own 'updated' date is not the date of the run) — "
+                "its age cannot be checked")
+    ages = [(today - date.fromisoformat(d)).days for d in dates]
+    if min(ages) < 0:
+        return "a result is dated after today — refused"
+    if max(ages) > RESULT_MAX_AGE_DAYS:
+        return "a result is older than %d days (dated %s) — too old to count" % (RESULT_MAX_AGE_DAYS, min(dates))
+    return None
+
+
+def _metric(key, label, publisher, unit, kind, family, run, cur, cand, comparable, why_not, dates, route,
+            observed):
+    """`observed`: per side ("current"/"candidate") the [effort, value] the
+    source actually states for that model on this row (effort stated by the
+    source, a real value, not flagged as another effort, duplicated or
+    estimated), else None — used only to detect contradicting sources."""
+    relevant, rel_text = relevance(family, route)
+    return {"key": key, "label": label, "publisher": publisher, "unit": unit, "kind": kind, "current": cur,
+            "candidate": cand, "comparable": comparable, "why_not": why_not, "family": family, "run": run,
+            "relevant": relevant, "relevance": rel_text, "result_dates": list(dates), "counted": False,
+            "not_counted": None, "observed": dict(observed)}
+
+
+def _pair_entry(st, current, candidate, current_effort, candidate_effort, route):
+    pair, rec = st["pair"], st["record"]
+    provider = pair["provider"]
+    order = [s[0] for s in st["provider"]["metrics"]]
+    metrics = []
+    for key in sorted(rec["metrics"], key=order.index):
+        m = rec["metrics"][key]
+        cur, cand = m["values"][current], m["values"][candidate]
+        if cur["value"] is None and cand["value"] is None:
             continue
-        order = [s[0] for s in st["provider"]["metrics"]]
-        metrics = []
-        for key in sorted(rec["metrics"], key=order.index):
-            m = rec["metrics"][key]
-            cur, cand = m["values"][current], m["values"][candidate]
-            comparable = (cur["value"] is not None and cand["value"] is not None and not cur["other_effort"]
-                          and not cand["other_effort"] and not m["conflict"] and not m["estimated"])
-            if cur["value"] is None and cand["value"] is None:
-                continue
-            why = None
-            if not comparable:
-                if m["conflict"]:
-                    why = "row duplicated on the page"
-                elif m["estimated"]:
-                    why = "marked as estimated by the aggregator"
-                elif cur["other_effort"] or cand["other_effort"]:
-                    why = "measured at another effort setting"
-                else:
-                    why = "only one model has a value"
-            metrics.append({"key": key, "label": m["label"], "publisher": m["publisher"], "unit": m["unit"],
-                            "kind": m["kind"], "current": cur["value"], "candidate": cand["value"],
-                            "comparable": comparable, "why_not": why})
-        efforts = dict(rec["efforts"])
-        setup_matches = (current_effort is not None and candidate_effort is not None
-                         and efforts.get(current) == current_effort and efforts.get(candidate) == candidate_effort)
-        entry = {"pair_id": pid, "provider": st["provider"]["label"], "limits": st["provider"]["limits"],
-                 "page": pair["page"], "updated_on": rec["updated_on"], "fetched_at": rec["fetched_at"],
-                 "age": st["age"], "status": st["status"], "efforts": efforts, "metrics": metrics,
-                 "setup_matches": setup_matches}
-        if st["status"] == "fresh":
-            out["fresh"].append(entry)
-            if setup_matches and any(x["comparable"] and x["candidate"] > x["current"] for x in metrics):
-                out["supports"] = True
+        comparable = (cur["value"] is not None and cand["value"] is not None and not cur["other_effort"]
+                      and not cand["other_effort"] and not m["conflict"] and not m["estimated"])
+        why = None
+        if not comparable:
+            if m["conflict"]:
+                why = "row duplicated on the page"
+            elif m["estimated"]:
+                why = "marked as estimated by the aggregator"
+            elif cur["other_effort"] or cand["other_effort"]:
+                why = "measured at another effort setting"
+            else:
+                why = "only one model has a value"
+        family, run = METRIC_EVALS[(provider, key)]
+        observed = {}
+        for side, mid, v in (("current", current, cur), ("candidate", candidate, cand)):
+            usable = (v["value"] is not None and not v["other_effort"] and not m["conflict"] and not m["estimated"]
+                      and rec["efforts"].get(mid) is not None)
+            observed[side] = [rec["efforts"][mid], v["value"]] if usable else None
+        metrics.append(_metric(key, m["label"], m["publisher"], m["unit"], m["kind"], family, run, cur["value"],
+                               cand["value"], comparable, why, (None, None), route, observed))
+    efforts = dict(rec["efforts"])
+    setup_matches = (current_effort is not None and candidate_effort is not None
+                     and efforts.get(current) == current_effort and efforts.get(candidate) == candidate_effort)
+    return {"pair_id": pair["id"], "source_kind": "comparison", "provider": st["provider"]["label"],
+            "limits": st["provider"]["limits"], "page": pair["page"], "updated_on": rec["updated_on"],
+            "fetched_at": rec["fetched_at"], "age": st["age"], "status": st["status"], "efforts": efforts,
+            "metrics": metrics, "setup_matches": setup_matches,
+            "setup": "each row as republished by %s from the publisher named on it; harness per publisher; no "
+                     "per-result date on this page" % st["provider"]["label"]}
+
+
+def _board_entry(st, current, candidate, current_effort, candidate_effort, route):
+    board, rec = st["board"], st["record"]
+    ids = {m[0] for m in board["models"]}
+    if current not in ids or candidate not in ids or current_effort not in EFFORTS or candidate_effort not in EFFORTS:
+        return None
+    cur = rec["results"].get(current, {}).get(current_effort)
+    cand = rec["results"].get(candidate, {}).get(candidate_effort)
+    if cur is None and cand is None:
+        return None
+    # Only what the page actually shows: a model's effort is "observed" only
+    # when a single usable row at exactly that level exists (fail closed).
+    cur_ok = cur is not None and not cur["conflict"] and cur["value"] is not None
+    cand_ok = cand is not None and not cand["conflict"] and cand["value"] is not None
+    cur_v = cur["value"] if cur_ok else None
+    cand_v = cand["value"] if cand_ok else None
+    comparable = cur_ok and cand_ok
+    why = None
+    if not comparable:
+        if (cur and cur["conflict"]) or (cand and cand["conflict"]):
+            why = "a row is listed more than once or ambiguously on the leaderboard (unknown)"
         else:
-            out["stale"].append(entry)
+            why = "only one model has a usable published result at these exact levels"
+    spec = board["metric"]
+    observed = {"current": [current_effort, cur_v] if cur_ok else None,
+                "candidate": [candidate_effort, cand_v] if cand_ok else None}
+    metric = _metric(spec[0], spec[1], spec[2], spec[3], spec[4], board["family"], board["run"], cur_v, cand_v,
+                     comparable, why, ((cur or {}).get("published_on") if cur_ok else None,
+                                       (cand or {}).get("published_on") if cand_ok else None), route, observed)
+    return {"pair_id": board["id"], "source_kind": "board", "provider": st["provider"]["label"],
+            "limits": ("aggregator leaderboard: every row states the model's reasoning effort and the date the "
+                       "result was published; only the rows at this route's exact levels are used"),
+            "page": board["page"], "updated_on": rec["updated_on"], "fetched_at": rec["fetched_at"],
+            "age": st["age"], "status": st["status"],
+            "efforts": {current: current_effort if cur_ok else None, candidate: candidate_effort if cand_ok else None},
+            "requested_efforts": {current: current_effort, candidate: candidate_effort},
+            "metrics": [metric], "setup_matches": comparable, "setup": board["setup"], "evaluator": board["evaluator"]}
+
+
+def _count(entry, x, today):
+    """Why one metric of one entry does not count (None = it counts)."""
+    if entry["status"] != "fresh":
+        return "copy not fresh (retrieved over 24 h ago or future-dated) — reference only"
+    if not x["comparable"]:
+        return "not comparable: %s" % x["why_not"]
+    if not x["relevant"]:
+        return x["relevance"]
+    if x["run"].startswith("unknown:"):
+        return "the source does not say who ran this result"
+    if not entry["setup_matches"]:
+        return "the source's stated reasoning effort differs from this route's levels or is not stated"
+    return result_age_problem(x["result_dates"], today)
+
+
+def _research(current, candidate, current_effort, candidate_effort, route, today):
+    out = []
+    for r in RESEARCH:
+        vals, effs = dict(r["values"]), dict(r["efforts"])
+        if set(vals) != {current, candidate}:
+            continue
+        relevant, rel_text = relevance(r["family"], route)
+        out.append({"id": r["id"], "source": r["source"], "page": r["page"], "published_on": r["published_on"],
+                    "reviewed_on": r["reviewed_on"],
+                    "age_days": (today - date.fromisoformat(r["published_on"])).days if today else None,
+                    "benchmark": r["benchmark"], "evaluator": r["evaluator"], "independent": r["independent"],
+                    "setup": r["setup"], "unit": r["unit"], "current": vals[current], "candidate": vals[candidate],
+                    "efforts": {current: effs[current], candidate: effs[candidate]},
+                    "setup_matches": effs[current] == current_effort and effs[candidate] == candidate_effort,
+                    "relevant": relevant, "relevance": rel_text, "counted": False,
+                    "not_counted": "bundled citation only (not fetched, never refreshed%s) — never counted" % (
+                        "; vendor-reported, not an independent evaluation" if not r["independent"] else "")})
+    return out
+
+
+def comparison(bctx, current, candidate, current_effort=None, candidate_effort=None, route=None, today=None):
+    """Evidence for the DIRECTED pair current -> candidate on one route
+    (route = copilot-model-refresh route key; today = the date result ages
+    are measured against, default: the context's date).
+
+    Returns {"fresh": [entry], "stale": [entry], "research": [citation],
+    "verdict": "none" | "favours" | "adverse" | "mixed", "higher", "lower",
+    "counted": [run], "conflicts": [label], "supports": verdict == "favours",
+    "mixed", "providers_disagree", "route", "role_note", "policy_version"}.
+
+    Entries come from the reviewed comparison pages (efforts as stated per
+    column) and leaderboards (only rows at the route's exact levels). Every
+    metric carries its family, underlying run, role relevance, result dates
+    and `counted` / `not_counted` (see _count: fresh copy, comparable,
+    relevant to the route, evaluator known, stated effort equal to the
+    route's levels, both results dated <= RESULT_MAX_AGE_DAYS and not in the
+    future). A run republished by several sources counts once. Any FRESH
+    source stating a different value for the same run, model and reasoning
+    effort — even an undated, context-only row — refutes it: nothing about
+    that run at that effort counts (listed in `conflicts`); a context-only
+    row is never made eligible by this. Leaderboard entries name only the
+    rows actually observed (a missing/ambiguous row is None in `efforts`,
+    and nothing is then compared).
+    `verdict` over the counted runs: "favours" = >= 1 higher for the
+    candidate and none lower — used only to OFFER an option (and draft it if
+    it is the only one), never to choose one. `mixed` / `providers_disagree`
+    are disclosures over every fresh comparable metric / composite."""
+    out = empty_comparison(route)
+    if not bctx or not bctx.get("available") or current == candidate:
+        return out
+    day = _as_date(today) or _as_date(bctx.get("today"))
+    want = {current, candidate}
+    entries = []
+    for pid in sorted(bctx.get("pairs") or {}):
+        st = bctx["pairs"][pid]
+        if {m for m, _n in st["pair"]["models"]} != want or st["record"] is None:
+            continue
+        entries.append(_pair_entry(st, current, candidate, current_effort, candidate_effort, route))
+    for bid in sorted(bctx.get("boards") or {}):
+        st = bctx["boards"][bid]
+        if st["record"] is None:
+            continue
+        entry = _board_entry(st, current, candidate, current_effort, candidate_effort, route)
+        if entry is not None:
+            entries.append(entry)
+    for entry in entries:
+        for x in entry["metrics"]:
+            x["not_counted"] = _count(entry, x, day)
+            x["counted"] = x["not_counted"] is None
+        out["fresh" if entry["status"] == "fresh" else "stale"].append(entry)
+    # Contradictions: every value a FRESH source actually states for the same
+    # underlying run, model and reasoning effort — counted or context-only
+    # (e.g. an undated comparison-page row) — must agree, or nothing about
+    # that run at that effort counts. A context-only row is only ever used to
+    # REFUTE a counted one, never to make anything count.
+    stated = {}
+    for e in out["fresh"]:
+        for x in e["metrics"]:
+            if x["run"].startswith("unknown:"):
+                continue
+            for side in ("current", "candidate"):
+                obs = x["observed"].get(side)
+                if obs is not None:
+                    stated.setdefault((x["run"], side, obs[0]), set()).add(obs[1])
+    disputed = {k for k, values in stated.items() if len(values) > 1}
+    for e in out["fresh"]:
+        for x in e["metrics"]:
+            keys = [(x["run"], side, x["observed"][side][0]) for side in ("current", "candidate")
+                    if x["observed"].get(side) is not None]
+            if not any(k in disputed for k in keys):
+                continue
+            text = ("sources report different values for this same run at the same reasoning effort — conflicted, "
+                    "not counted")
+            if x["counted"]:
+                if x["label"] not in out["conflicts"]:
+                    out["conflicts"].append(x["label"])
+            elif x["not_counted"] and not x["not_counted"].startswith("sources report different values"):
+                text += "; also: " + x["not_counted"]
+            x["counted"] = False
+            x["not_counted"] = text
+    # One vote per underlying run (all remaining counted rows of a run agree).
+    by_run = {}
+    for e in out["fresh"]:
+        for x in e["metrics"]:
+            if x["counted"]:
+                by_run.setdefault(x["run"], []).append((e, x))
+    for run in sorted(by_run):
+        items = by_run[run]
+        if len({(x["current"], x["candidate"]) for _e, x in items}) > 1:
+            for _e, x in items:
+                x["counted"] = False
+                x["not_counted"] = "sources report different values for this same run — conflicted, not counted"
+            out["conflicts"].append(items[0][1]["label"])
+            continue
+        first_e, first = items[0]
+        for e, x in items[1:]:
+            x["counted"] = False
+            x["not_counted"] = "the same underlying run as %s's row — counted once" % first_e["provider"]
+        out["counted"].append({"run": run, "label": first["label"], "publisher": first["publisher"],
+                               "provider": first_e["provider"], "unit": first["unit"], "current": first["current"],
+                               "candidate": first["candidate"], "result_dates": list(first["result_dates"]),
+                               "direction": (first["candidate"] > first["current"])
+                               - (first["candidate"] < first["current"])})
+    higher = sum(1 for c in out["counted"] if c["direction"] > 0)
+    lower = sum(1 for c in out["counted"] if c["direction"] < 0)
+    out["higher"], out["lower"] = higher, lower
+    out["verdict"] = ("none" if not higher and not lower else "favours" if not lower
+                      else "adverse" if not higher else "mixed")
+    out["supports"] = out["verdict"] == "favours"
+    out["research"] = _research(current, candidate, current_effort, candidate_effort, route, day)
     # Disclosures (never a verdict): listed comparable metrics point in both
     # directions, and/or two providers' own composite scores disagree.
     dirs = {(x["candidate"] > x["current"]) - (x["candidate"] < x["current"])

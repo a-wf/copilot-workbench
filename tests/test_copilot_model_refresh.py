@@ -2834,6 +2834,23 @@ class TestProposalScopedReview(LiveRefreshCase):
 
 
 BENCHMARK_HELPER = ROOT / "bin" / "copilot_model_benchmarks.py"
+SOL = "gpt-6.1-sol"
+SONNET = "claude-sonnet-5.5"
+TERRA = "gpt-6.1-terra"
+BOARD_PAGE = "https://www.benchleader.com/benchmarks/aa_frontiercode_20"
+APPROVED_BENCHMARK_URLS = (
+    "https://www.benchleader.com/compare/claude-sonnet-5-5-vs-gpt-6-1-terra.md",
+    "https://www.benchleader.com/compare/gpt-6-1-sol-vs-gpt-6-2-sol.md",
+    "https://benchlm.ai/compare/claude-sonnet-5-5-vs-gpt-6-1-terra",
+    "https://benchlm.ai/compare/gpt-6-1-sol-vs-gpt-6-2-sol",
+    BOARD_PAGE + ".md",
+)
+BOARD_MODELS = {
+    SOL: ("GPT-6.1 Sol", "gpt-6-1-sol", "OpenAI"),
+    NEW: ("GPT-6.2 Sol", "gpt-6-2-sol", "OpenAI"),
+    SONNET: ("Claude Sonnet 5.5", "claude-sonnet-5-5", "Anthropic"),
+    TERRA: ("GPT-6.1 Terra", "gpt-6-1-terra", "OpenAI"),
+}
 
 
 def comparison_fixture(pair, values=None, efforts=("max", "max"), updated=True,
@@ -2878,6 +2895,25 @@ def comparison_fixture(pair, values=None, efforts=("max", "max"), updated=True,
     return ("\n".join(lines) + "\n").encode()
 
 
+def board_fixture(rows=None):
+    """Synthetic scores/dates in the reviewed FrontierCode Markdown shape."""
+    if rows is None:
+        rows = ((SOL, "medium", "71%", "2026-10-19"), (NEW, "medium", "82%", "2026-11-05"),
+                (SOL, "xhigh", "74%", "2026-10-20"), (NEW, "xhigh", "84%", "2026-11-06"),
+                (SONNET, "high", "68%", "2026-10-21"), (TERRA, "high", "79%", "2026-11-07"))
+    lines = ["---", "url: " + BOARD_PAGE, "---", "# FrontierCode 2.0 (AA) leaderboard",
+             "**Published by**: [Artificial Analysis](https://artificialanalysis.ai/evaluations/frontiercode-2-0)",
+             "**Data as of**: 16 November 2026",
+             "| # | Model | Score | Index | Published |", "|---|---|---|---|---|"]
+    for i, (model, effort, value, published) in enumerate(rows, 1):
+        name, slug, developer = BOARD_MODELS.get(model, ("Unreviewed Model", "unreviewed-model", "Unknown"))
+        link = "https://www.benchleader.com/models/%s#%s" % (slug, effort)
+        lines.append("| %d | [%s](%s) [%s](%s) %s | %s | 0 | %s |" %
+                     (i, name, link, "no reasoning" if effort == "none" else effort, link,
+                      developer, value, published))
+    return ("\n".join(lines) + "\n").encode()
+
+
 class TestPublicBenchmarkEvidence(unittest.TestCase):
     """Offline parsing, cache, comparison and bounded transport contracts."""
 
@@ -2898,14 +2934,16 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
 
     def fetch(self, url, timeout, max_bytes, deadline):
         self.calls.append((url, timeout, max_bytes, deadline))
+        if url == BOARD_PAGE + ".md":
+            return board_fixture()
         pair = next(p for p in self.b.PAIRS if p["url"] == url)
         return comparison_fixture(pair)
 
     def refreshed(self, now=NOW, fetcher=None):
         return self.b.refresh(str(self.cache), now, True, fetcher=fetcher or self.fetch)
 
-    def compared(self, ctx):
-        return self.b.comparison(ctx, "gpt-6.1-sol", NEW, "max", "max")
+    def compared(self, ctx, effort="max", route="coder"):
+        return self.b.comparison(ctx, SOL, NEW, effort, effort, route)
 
     def test_fixed_registry_and_exact_public_urls_only(self):
         self.assertEqual(len(self.b.PAIRS), 4)
@@ -2913,17 +2951,17 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
         self.assertEqual({frozenset(m for m, _ in p["models"]) for p in self.b.PAIRS},
                          {frozenset(("claude-sonnet-5.5", "gpt-6.1-terra")),
                           frozenset(("gpt-6.1-sol", NEW))})
-        self.assertEqual(self.b.ALLOWED_URLS, frozenset(p["url"] for p in self.b.PAIRS))
-        for p in self.b.PAIRS:
+        self.assertEqual(self.b.ALLOWED_URLS, set(APPROVED_BENCHMARK_URLS))
+        for p in self.b.SOURCES:
             self.assertTrue(p["url"].startswith("https://"))
             self.assertNotRegex(p["url"], r"[@?#]")
 
     def test_fetch_all_fresh_attributable_values_no_average_or_winner(self):
         ctx = self.refreshed()
-        self.assertEqual(self.calls, [(p["url"], 8, 1_000_000, 120.0) for p in self.b.PAIRS])
+        self.assertEqual(self.calls, [(p["url"], 8, 1_000_000, 120.0) for p in self.b.SOURCES])
         self.assertTrue(all(s["status"] == "fresh" for s in ctx["pairs"].values()))
         comp = self.compared(ctx)
-        self.assertTrue(comp["supports"])
+        self.assertFalse(comp["supports"], "fresh comparison pages have no per-result dates")
         self.assertTrue(comp["mixed"])
         self.assertTrue(comp["providers_disagree"])
         self.assertEqual({e["provider"] for e in comp["fresh"]}, {"BenchLeader", "BenchLM"})
@@ -2955,15 +2993,16 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
         self.refreshed(now=NOW + 299)
         self.assertEqual(self.calls, [])
         self.refreshed(now=NOW + 300)
-        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(len(self.calls), len(self.b.SOURCES))
         cache, warning = self.b.read_cache(str(self.cache))
         self.assertIsNone(warning)
         for age, state in ((0, "fresh"), (86400, "fresh"),
                            (86401, "stale"), (-1, "future")):
             with self.subTest(age=age):
                 ctx = self.b.context(cache, NOW + 300 + age)
-                self.assertEqual({s["status"] for s in ctx["pairs"].values()}, {state})
-                self.assertEqual(self.compared(ctx)["supports"], state == "fresh")
+                self.assertEqual({s["status"] for s in (*ctx["pairs"].values(), *ctx["boards"].values())},
+                                 {state})
+                self.assertEqual(self.compared(ctx, "medium")["supports"], state == "fresh")
 
     def test_partial_error_retains_copy_and_sanitizes_error_without_poisoning_other_sources(self):
         old = self.refreshed()
@@ -2994,11 +3033,13 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
                 self.assertTrue(all(s["last_error"] for s in ctx["pairs"].values()))
 
     def test_shared_budget_skips_remaining_requests_after_deadline(self):
-        with mock.patch.object(self.b.time, "monotonic", side_effect=(100, 100, 121, 121, 121)):
+        with mock.patch.object(self.b.time, "monotonic",
+                               side_effect=[100, 100] + [121] * (len(self.b.SOURCES) - 1)):
             ctx = self.refreshed()
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(sum(s["status"] == "missing" for s in ctx["pairs"].values()), 3)
-        self.assertTrue(all("deadline" in s["last_error"] for s in list(ctx["pairs"].values())[1:]))
+        skipped = [s for s in (*ctx["pairs"].values(), *ctx["boards"].values()) if s["status"] == "missing"]
+        self.assertEqual(len(skipped), len(self.b.SOURCES) - 1)
+        self.assertTrue(all("deadline" in s["last_error"] for s in skipped))
 
     def test_cache_only_and_kill_switches_do_not_fetch_or_write(self):
         self.refreshed()
@@ -3085,6 +3126,315 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
         metric = next(m for m in comp["fresh"][0]["metrics"] if m["kind"] == "composite")
         self.assertFalse(metric["comparable"])
         self.assertIn("estimated", metric["why_not"])
+
+    def test_board_identity_header_and_publisher_must_match(self):
+        board, = self.b.BOARDS
+        raw = board_fixture()
+        for old, new in ((board["page"].encode(), b"https://wrong.invalid/board"),
+                         (b"2.0 (AA) leaderboard", b"2.1 (AA) leaderboard"),
+                         (b"Score | Index", b"Rating | Index"),
+                         (b"[Artificial Analysis]", b"[Different Publisher]"),
+                         (b"artificialanalysis.ai/evaluations", b"wrong.invalid/evaluations")):
+            with self.subTest(field=old), self.assertRaises(self.b.BenchmarkError):
+                self.b.parse_board(board, raw.replace(old, new))
+
+    def test_board_rejects_bad_rows_without_losing_other_exact_levels(self):
+        board, = self.b.BOARDS
+        first = (SOL, "medium", "0%", "2026-10-19")
+        second = (NEW, "medium", "100%", "2026-11-05")
+        duplicate = (NEW, "xhigh", "93%", "2026-11-06")
+        raw = board_fixture((first, second, duplicate, duplicate, (SOL, "high", "101%", "2026-11-01"),
+                             (SOL, "low", "70", "2026-11-01"), (NEW, "none", "61%", "2026-02-31"),
+                             ("unreviewed-model", "medium", "100%", "2026-11-05")))
+        parsed = self.b.parse_board(board, raw)
+        self.assertEqual(parsed["updated_on"], "2026-11-16")
+        self.assertEqual(set(parsed["results"]), {SOL, NEW})
+        a, b = parsed["results"][SOL], parsed["results"][NEW]
+        self.assertEqual(a["medium"], {"value": 0.0, "published_on": "2026-10-19", "conflict": False})
+        self.assertEqual(b["medium"], {"value": 100.0, "published_on": "2026-11-05", "conflict": False})
+        self.assertEqual(b["xhigh"], {"value": None, "published_on": None, "conflict": True})
+        self.assertIsNone(a["high"]["value"])
+        self.assertIsNone(a["low"]["value"])
+        self.assertIsNone(b["none"]["published_on"])
+        good = board_fixture((first, second))
+        for old, new in ((b"[GPT-6.2 Sol]", b"[GPT-6.1 Sol]"),
+                         (b"[medium](https://www.benchleader.com/models/gpt-6-2-sol#medium)",
+                          b"[high](https://www.benchleader.com/models/gpt-6-2-sol#medium)"),
+                         (b"[medium](https://www.benchleader.com/models/gpt-6-2-sol#medium)",
+                          b"[medium](https://wrong.invalid/models/gpt-6-2-sol#medium)"),
+                         (b"#medium) OpenAI | 100%", b"#medium) Anthropic | 100%")):
+            with self.subTest(row=old):
+                results = self.b.parse_board(board, good.replace(old, new))["results"]
+                self.assertEqual(results[SOL], {"medium": a["medium"]})
+                self.assertEqual(results[NEW], {"medium": {"value": None, "published_on": None,
+                                                          "conflict": True}})
+
+    def test_malformed_board_duplicates_quarantine_only_the_affected_slots_in_either_order(self):
+        board, = self.b.BOARDS
+        good = board_fixture()
+        original = self.b.parse_board(board, good)["results"]
+        lines = good.splitlines()
+        new_row = next(line for line in lines if b"gpt-6-2-sol#medium" in line)
+        link = b"https://www.benchleader.com/models/gpt-6-2-sol"
+        unknown = {"value": None, "published_on": None, "conflict": True}
+        cases = (
+            ("bad shape", new_row.replace(b"[medium]", b"[unrecognized]"), ("medium",)),
+            ("missing column", new_row.replace(b" | 0 | ", b" | "), ("medium",)),
+            ("missing effort", new_row.replace(b"#medium", b"").replace(b"[medium]", b"[unknown]"),
+             ("medium", "xhigh")),
+            ("unrecognized effort", new_row.replace(b"#medium", b"#invalid"), ("medium", "xhigh")),
+            ("contradictory effort hints", new_row.replace(b"[medium](" + link + b"#medium",
+                                                           b"[xhigh](" + link + b"#xhigh"),
+             ("medium", "xhigh")),
+            ("unreviewed model", new_row.replace(link, b"https://www.benchleader.com/models/unreviewed")
+             .replace(b" | 0 | ", b" | "), ()),
+        )
+        for case, malformed, affected in cases:
+            for position in (lines.index(new_row), len(lines)):
+                with self.subTest(case=case, position=position):
+                    raw = b"\n".join([*lines[:position], malformed, *lines[position:]]) + b"\n"
+                    expected = copy.deepcopy(original)
+                    for effort in affected:
+                        expected[NEW][effort] = unknown
+                    self.assertEqual(self.b.parse_board(board, raw)["results"], expected)
+
+    def test_board_rows_missing_outer_delimiters_do_not_end_table_or_hide_duplicates(self):
+        board, = self.b.BOARDS
+        good = board_fixture()
+        original = self.b.parse_board(board, good)["results"]
+        lines = good.splitlines()
+        first_row = next(i for i, line in enumerate(lines) if line.startswith(b"| 1 |"))
+        row = next(line for line in lines if b"gpt-6-2-sol#medium" in line)
+        unknown = {"value": None, "published_on": None, "conflict": True}
+        cases = (
+            ("missing leading delimiter", row[1:], ("medium",)),
+            ("missing trailing delimiter", row[:-1], ("medium",)),
+            ("missing both delimiters", row[1:-1], ("medium",)),
+            ("missing delimiter and effort", row[:-1].replace(b"#medium", b"").replace(b"[medium]", b"[unknown]"),
+             ("medium", "xhigh")),
+            ("unreviewed model without delimiters", row[1:-1].replace(b"/gpt-6-2-sol#", b"/unreviewed-model#"), ()),
+        )
+        for case, malformed, affected in cases:
+            for position in (first_row, len(lines)):
+                with self.subTest(case=case, position=position):
+                    raw = b"\n".join([*lines[:position], malformed, *lines[position:]]) + b"\n"
+                    expected = copy.deepcopy(original)
+                    for effort in affected:
+                        expected[NEW][effort] = unknown
+                    self.assertEqual(self.b.parse_board(board, raw)["results"], expected)
+
+    def test_blank_or_heading_ends_board_table_before_later_model_links(self):
+        board, = self.b.BOARDS
+        good = board_fixture()
+        expected = self.b.parse_board(board, good)["results"]
+        duplicate = next(line for line in good.splitlines() if b"gpt-6-2-sol#medium" in line)
+        for boundary in (b"", b"   ", b"## Notes on the leaderboard"):
+            with self.subTest(boundary=boundary):
+                # Either row would alter the registered model's result if
+                # parsed inside the table; neither is evidence past its end.
+                raw = good + b"\n".join((boundary, duplicate[:-1], duplicate, b""))
+                self.assertEqual(self.b.parse_board(board, raw)["results"], expected)
+
+    def test_overlong_board_row_refuses_page_instead_of_ending_table(self):
+        board, = self.b.BOARDS
+        good = board_fixture()
+        lines = good.splitlines()
+        first_row = next(i for i, line in enumerate(lines) if line.startswith(b"| 1 |"))
+        row = next(line for line in lines if b"gpt-6-2-sol#medium" in line)
+        at_limit = good.replace(row, row.ljust(self.b.MAX_LINE_CHARS, b" "), 1)
+        self.assertEqual(self.b.parse_board(board, at_limit)["results"], self.b.parse_board(board, good)["results"])
+        # A registered model link in an overlong, malformed duplicate
+        # cannot be silently ignored, even after every valid result.
+        overlong = row[:-1].ljust(self.b.MAX_LINE_CHARS + 1, b"x")
+        for position in (first_row, len(lines)):
+            with self.subTest(position=position):
+                raw = b"\n".join([*lines[:position], overlong, *lines[position:]]) + b"\n"
+                with self.assertRaisesRegex(self.b.BenchmarkError, "over-long leaderboard row"):
+                    self.b.parse_board(board, raw)
+
+    def test_board_row_cap_excludes_only_the_first_header_separator(self):
+        board, = self.b.BOARDS
+        first = (SOL, "medium", "71%", "2026-10-19")
+        ignored = ("unreviewed-model", "medium", "10%", "2026-11-05")
+        minimal = board_fixture((first,))
+        expected = self.b.parse_board(board, minimal)["results"]
+        separator = minimal.splitlines()[-2]
+        malformed = board_fixture((ignored,)).splitlines()[-1][:-1]
+        for label, extra, accepted_rows in (("normal", None, 400),
+                                            ("extra separator", separator, 399),
+                                            ("malformed row", malformed, 399)):
+            for data_rows in (accepted_rows, accepted_rows + 1):
+                with self.subTest(extra=label, data_rows=data_rows):
+                    raw = board_fixture((first,) + (ignored,) * (data_rows - 1))
+                    if extra is not None:
+                        raw = raw.replace(separator + b"\n", separator + b"\n" + extra + b"\n", 1)
+                    if data_rows == accepted_rows:
+                        self.assertEqual(self.b.parse_board(board, raw)["results"], expected)
+                    else:
+                        with self.assertRaisesRegex(self.b.BenchmarkError, "too many leaderboard rows"):
+                            self.b.parse_board(board, raw)
+
+    def test_board_cache_round_trip_and_tampered_result_fields_fail_closed(self):
+        board, = self.b.BOARDS
+        key = board["id"]
+        ctx = self.refreshed()
+        record = ctx["boards"][key]["record"]
+        self.assertEqual(record["content_sha256"], hashlib.sha256(board_fixture()).hexdigest())
+        self.assertEqual(record["results"], self.b.parse_board(board, board_fixture())["results"])
+        before = self.cache.read_bytes()
+        self.assertEqual(self.b.refresh(str(self.cache), NOW, False)["boards"][key]["record"], record)
+        good = json.loads(before)
+        for field, value in (("published_on", "2026-02-31"), ("value", True), ("value", 101),
+                             ("conflict", True), ("extra", "unreviewed field")):
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(good)
+                changed["records"][key]["results"][NEW]["medium"][field] = value
+                self.cache.write_text(json.dumps(changed))
+                cache, warning = self.b.read_cache(str(self.cache))
+                self.assertEqual(cache["records"], {})
+                self.assertIsNotNone(warning)
+
+    def test_offline_cache_from_older_board_parsers_is_ignored(self):
+        board, = self.b.BOARDS
+        self.assertTrue(self.compared(self.refreshed(), "medium")["supports"])
+        good = json.loads(self.cache.read_bytes())
+        # V1 predates ambiguity quarantine; v2 still stopped on a missing
+        # delimiter. Check the old full cache and a mixed-version cache.
+        fetcher = mock.Mock(side_effect=AssertionError("offline fetch"))
+        for version in (1, 2):
+            with mock.patch.object(self.b, "BOARD_PARSER_VERSION", version):
+                old_registry = self.b.registry_digest()
+            for registry in (old_registry, good["registry"]):
+                with self.subTest(version=version, mixed=registry == good["registry"]):
+                    old = copy.deepcopy(good)
+                    old["registry"] = registry
+                    old["records"][board["id"]]["parser_version"] = version
+                    raw = json.dumps(old).encode()
+                    self.cache.write_bytes(raw)
+                    ctx = self.b.refresh(str(self.cache), NOW, False, fetcher=fetcher)
+                    self.assertEqual(ctx["boards"][board["id"]]["status"], "missing")
+                    self.assertIsNotNone(ctx["warning"])
+                    self.assertFalse(self.compared(ctx, "medium")["supports"])
+                    self.assertEqual(self.cache.read_bytes(), raw)
+        fetcher.assert_not_called()
+
+    def test_only_exact_role_pair_and_efforts_count_and_direction_reverses(self):
+        ctx = self.refreshed()
+        comp = self.compared(ctx, "medium")
+        self.assertEqual((comp["verdict"], comp["higher"], comp["lower"]), ("favours", 1, 0))
+        run, = comp["counted"]
+        self.assertEqual((run["publisher"], run["current"], run["candidate"], run["result_dates"]),
+                         ("Artificial Analysis", 71.0, 82.0, ["2026-10-19", "2026-11-05"]))
+        reverse = self.b.comparison(ctx, NEW, SOL, "medium", "medium", "coder")
+        self.assertEqual((reverse["verdict"], reverse["higher"], reverse["lower"]), ("adverse", 0, 1))
+        self.assertEqual((reverse["counted"][0]["current"], reverse["counted"][0]["candidate"]), (82.0, 71.0))
+        for route in ("planner", "task", "tester", "reviewer", "test-reviewer"):
+            with self.subTest(route=route):
+                view = self.compared(ctx, "medium", route)
+                self.assertEqual(view["verdict"], "none")
+                self.assertTrue(any(e["source_kind"] == "board" for e in view["fresh"]))
+        for effort in (None, "low"):
+            with self.subTest(effort=effort):
+                self.assertFalse(self.b.comparison(ctx, SOL, NEW, "medium", effort, "coder")["supports"])
+                self.assertFalse(self.b.comparison(ctx, SOL, NEW, effort, "medium", "coder")["supports"])
+        different_levels = self.b.comparison(ctx, SOL, NEW, "medium", "xhigh", "coder")["counted"]
+        self.assertEqual([(r["current"], r["candidate"]) for r in different_levels], [(71.0, 84.0)])
+
+    def test_result_age_is_per_result_and_not_page_or_fetch_age(self):
+        for age, expected in ((90, True), (91, False), (-1, False), (None, False)):
+            with self.subTest(age=age):
+                self.cache.unlink(missing_ok=True)
+                published = "—" if age is None else (
+                    datetime.fromtimestamp(NOW, timezone.utc).date() - timedelta(days=age)).isoformat()
+                raw = board_fixture(((SOL, "medium", "71%", published),
+                                     (NEW, "medium", "82%", "2026-11-05")))
+                ctx = self.refreshed(fetcher=lambda url, *args: raw if url == BOARD_PAGE + ".md"
+                                     else self.fetch(url, *args))
+                comp = self.compared(ctx, "medium")
+                entry = next(e for e in comp["fresh"] if e["source_kind"] == "board")
+                metric, = entry["metrics"]
+                self.assertEqual(entry["updated_on"], "2026-11-16")
+                self.assertEqual(metric["counted"], expected)
+                self.assertEqual(comp["supports"], expected)
+                if not expected:
+                    self.assertRegex(metric["not_counted"], "older than|after today|date not stated")
+
+    def test_undated_swe_test_writing_is_tester_context_not_test_review_evidence(self):
+        source = self.b.PAIRS[1]
+        raw = comparison_fixture(source, values=(
+            ("SWE Atlas v1.1", "Scale AI SEAL", "70%", "90%"),
+            ("SWE Atlas v1.1: Test Writing", "Scale AI SEAL", "60%", "85%"),
+            ("SWE Atlas v1.1: Test Writing", "Unreviewed vendor", "10%", "100%")))
+        ctx = self.refreshed(fetcher=lambda url, *args: {
+            source["url"]: raw,
+        }.get(url, b"unavailable"))
+        for route in ("tester", "test-reviewer"):
+            with self.subTest(route=route):
+                comp = self.compared(ctx, "max", route)
+                self.assertEqual(comp["counted"], [])
+                entry, = comp["fresh"]
+                test_writing = next(m for m in entry["metrics"] if m["label"].endswith("Test Writing"))
+                self.assertEqual((test_writing["current"], test_writing["candidate"], test_writing["publisher"]),
+                                 (60.0, 85.0, "Scale AI SEAL"))
+                self.assertEqual(test_writing["relevant"], route == "tester")
+                self.assertIn("result date not stated" if route == "tester" else "test-reviewer",
+                              test_writing["not_counted"])
+
+    def test_matching_run_copies_count_once_conflicting_copies_count_zero(self):
+        ctx = self.refreshed()
+        # Model a second dated republisher without adding it to the real
+        # fetch allowlist. The shipped comparison-page copy has no dates.
+        original, = ctx["boards"].values()
+        copied = copy.deepcopy(original)
+        ctx["boards"]["fixture-second-dated-copy"] = copied
+        self.assertEqual(len(self.compared(ctx, "medium")["counted"]), 1)
+        copied["record"]["results"][NEW]["medium"]["value"] = 91
+        comp = self.compared(ctx, "medium")
+        self.assertEqual(comp["conflicts"], ["FrontierCode 2.0"])
+        self.assertEqual((comp["verdict"], comp["counted"]), ("none", []))
+
+    def test_fresh_undated_frontiercode_copy_can_refute_but_not_vote(self):
+        pair = next(p for p in self.b.PAIRS if p["provider"] == "benchleader"
+                    and {mid for mid, _ in p["models"]} == {SOL, NEW})
+        for case, efforts, scores, refutes, reason in (
+                ("contradicts", ("medium", "medium"), ("71%", "65%"), True, "conflicted"),
+                ("contradicts on only one model", ("max", "medium"), ("n/a", "65%"), True, "conflicted"),
+                ("agrees", ("medium", "medium"), ("71%", "82%"), False, "result date not stated"),
+                ("different effort", ("medium", "xhigh"), ("71%", "65%"), False, "reasoning effort differs"),
+                ("marked other effort", ("medium", "medium"), ("71%", "65%†"), False, "measured at another effort"),
+                ("estimated", ("medium", "medium"), ("71%", "65%"), False, "marked as estimated"),
+                ("stale", ("medium", "medium"), ("71%", "65%"), False, "copy not fresh")):
+            with self.subTest(case=case):
+                self.cache.unlink(missing_ok=True)
+                raw = comparison_fixture(pair, efforts=efforts, values=(
+                    ("FrontierCode 2.0 (AA)", "Artificial Analysis", *scores),))
+                self.refreshed(fetcher=lambda url, *args: raw if url == pair["url"] else self.fetch(url, *args))
+                cache, warning = self.b.read_cache(str(self.cache))
+                self.assertIsNone(warning)
+                record = cache["records"][pair["id"]]
+                metric = record["metrics"]["frontiercode_20_aa"]
+                if case == "estimated":
+                    # The reviewed FrontierCode comparison parser has no
+                    # estimate marker. Exercise the normalized evidence flag.
+                    metric["estimated"] = True
+                    self.b.validate_record(pair["id"], record)
+                if case == "stale":
+                    epoch = NOW - self.b.FRESH_SECONDS - 1
+                    record.update(fetched_epoch=epoch, fetched_at=self.b._now_iso(epoch))
+                comp = self.compared(self.b.context(cache, NOW), "medium")
+                source, = [e for e in comp["stale" if case == "stale" else "fresh"]
+                           if e["pair_id"] == pair["id"]]
+                published, = source["metrics"]
+                self.assertEqual(published["result_dates"], [None, None])
+                self.assertFalse(published["counted"])
+                self.assertIn(reason, published["not_counted"])
+                self.assertEqual(comp["conflicts"], ["FrontierCode 2.0"] if refutes else [])
+                self.assertEqual((comp["verdict"], comp["higher"]), ("none", 0) if refutes else ("favours", 1))
+                if refutes:
+                    self.assertEqual(comp["counted"], [])
+                else:
+                    counted, = comp["counted"]
+                    self.assertEqual((counted["current"], counted["candidate"]), (71.0, 82.0))
 
     def test_cache_schema_registry_duplicates_nonfinite_and_model_identity_refuse(self):
         self.refreshed()
@@ -3360,18 +3710,23 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
                     with self.assertRaises(self.b.BenchmarkError):
                         self.b._curl_fetch(pair["url"], "www.benchleader.com", (2, "8.8.8.8"), 8, 100, 120)
 
-    def test_support_requires_both_explicit_model_efforts_to_match_the_route(self):
+    def test_comparison_setup_matches_each_models_effort_but_undated_results_do_not_count(self):
         ctx = self.refreshed()
-        for current, candidate, expected in (
+        for current, candidate, setup_matches in (
                 ("max", "max", True), ("max", "low", False), ("low", "max", False),
                 ("low", "low", False), (None, "max", False), ("max", None, False), (None, None, False)):
             with self.subTest(current=current, candidate=candidate):
-                comp = self.b.comparison(ctx, "gpt-6.1-sol", NEW, current, candidate)
-                self.assertEqual(comp["supports"], expected)
+                comp = self.b.comparison(ctx, SOL, NEW, current, candidate, "task")
+                self.assertEqual(comp["counted"], [])
+                self.assertFalse(comp["supports"])
                 self.assertEqual(len(comp["fresh"]), 2, "mismatches remain visible as context")
                 leader = next(e for e in comp["fresh"] if e["provider"] == "BenchLeader")
-                self.assertEqual(leader["setup_matches"], expected)
-                self.assertEqual(leader["efforts"], {"gpt-6.1-sol": "max", NEW: "max"})
+                self.assertEqual(leader["setup_matches"], setup_matches)
+                self.assertEqual(leader["efforts"], {SOL: "max", NEW: "max"})
+                terminal = next(m for m in leader["metrics"] if m["key"] == "terminal_bench")
+                self.assertTrue(terminal["relevant"], "Terminal-Bench measures task work, not code review")
+                self.assertIn("result date not stated" if setup_matches else "reasoning effort",
+                              terminal["not_counted"])
                 self.assertFalse(next(e for e in comp["fresh"] if e["provider"] == "BenchLM")["setup_matches"])
 
         # Matching means each model's own level, not an invented requirement
@@ -3380,14 +3735,22 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
         pair = self.b.PAIRS[1]
         ctx = self.refreshed(fetcher=lambda url, *a: comparison_fixture(
             pair, efforts=("max", "low")) if url == pair["url"] else b"unrecognized")
-        self.assertTrue(self.b.comparison(ctx, "gpt-6.1-sol", NEW, "max", "low")["supports"])
-        self.assertFalse(self.b.comparison(ctx, "gpt-6.1-sol", NEW, "max", "high")["supports"])
+        for candidate, setup_matches in (("low", True), ("high", False)):
+            with self.subTest(candidate=candidate):
+                comp = self.b.comparison(ctx, SOL, NEW, "max", candidate, "task")
+                source, = comp["fresh"]
+                self.assertEqual(source["efforts"], {SOL: "max", NEW: "low"})
+                self.assertEqual(source["setup_matches"], setup_matches)
+                self.assertFalse(comp["supports"])
         for efforts in ((None, "max"), ("max", None)):
             with self.subTest(source_efforts=efforts):
                 self.cache.unlink()
                 ctx = self.refreshed(fetcher=lambda url, *a: comparison_fixture(
                     pair, efforts=efforts) if url == pair["url"] else b"unrecognized")
-                self.assertFalse(self.b.comparison(ctx, "gpt-6.1-sol", NEW, "max", "max")["supports"])
+                comp = self.b.comparison(ctx, SOL, NEW, "max", "max", "task")
+                source, = comp["fresh"]
+                self.assertFalse(source["setup_matches"])
+                self.assertFalse(comp["supports"])
 
     def test_unknown_source_effort_with_higher_score_is_context_only(self):
         pair = self.b.PAIRS[3]
@@ -3457,6 +3820,8 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
 
     def fetch_benchmarks(self, url, timeout, max_bytes):
         self.benchmark_fetches.append((url, timeout, max_bytes))
+        if url == BOARD_PAGE + ".md":
+            return self.benchmark_pages.get(url, board_fixture())
         pair = next(p for p in self.b.PAIRS if p["url"] == url)
         return self.benchmark_pages.get(url) or comparison_fixture(
             pair, efforts=tuple(self.benchmark_efforts[mid] for mid, _ in pair["models"]))
@@ -3539,7 +3904,8 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         self.assertEqual(self.machine(out, "SELECTED"), [["0"]])
         self.assertEqual(len(self.fetches), 1)
         self.assertEqual(len(self.docs_fetches), 2)
-        self.assertEqual(len(self.benchmark_fetches), 4)
+        self.assertEqual({url for url, _, _ in self.benchmark_fetches}, self.b.ALLOWED_URLS)
+        self.assertEqual(len(self.benchmark_fetches), len(self.b.ALLOWED_URLS))
 
     def test_explicit_cost_led_retains_legacy_automatic_saving_proposals(self):
         self.markdown = self.live_prices(new=5, cheap=6)
@@ -3553,43 +3919,98 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         self.assertIn("CHANGE proposed", out)
         self.assertEqual(self.protected_bytes(), before)
 
-    def test_real_comparisons_offer_sol_and_terra_only_for_exact_pairs(self):
-        for effort in ("medium", "xhigh"):
-            with self.subTest(source_effort=effort):
-                self.benchmark_efforts.update({"gpt-6.1-sol": effort, NEW: effort})
+    def test_coder_offer_and_draft_require_the_exact_dated_board_pair(self):
+        before = self.protected_bytes()
+        board_url = BOARD_PAGE + ".md"
+        pair = next(p for p in self.b.PAIRS if p["provider"] == "benchleader"
+                    and {mid for mid, _ in p["models"]} == {SOL, NEW})
+        values = dict(self.defaults["coder"], model=NEW)
+        for candidate_effort, conflict, expected in (("xhigh", False, False), ("medium", False, True),
+                                                     ("medium", True, False)):
+            with self.subTest(candidate_effort=candidate_effort, conflict=conflict):
+                self.benchmark_pages[board_url] = board_fixture((
+                    (SOL, "medium", "71%", "2026-10-19"), (NEW, candidate_effort, "82%", "2026-11-05"),
+                    (SONNET, "high", "68%", "2026-10-21"), (TERRA, "high", "79%", "2026-11-07")))
+                if conflict:
+                    self.benchmark_pages[pair["url"]] = comparison_fixture(pair, efforts=("medium", "medium"),
+                        values=(("FrontierCode 2.0 (AA)", "Artificial Analysis", "71%", "65%"),))
                 Path(self.paths.benchmarks).unlink(missing_ok=True)
                 rows = self.rows(self.context())
-                self.assertTrue(all(r["proposed"] is None for r in rows.values()))
-                for key in ("planner", "coder", "tester"):
-                    options = [a for a in rows[key]["alternatives"] if a["model"] == NEW]
-                    if self.defaults[key]["reasoning_effort"] != effort:
-                        self.assertEqual(options, [])
-                        continue
-                    self.assertEqual(len(options), 1)
-                    alt = options[0]
-                    self.assertEqual(alt["bases"], ["benchmark"])
-                    self.assertEqual(alt["values"], dict(self.defaults[key], model=NEW))
-                    self.assertTrue(alt["benchmark"]["supports"])
-                for key in ("reviewer", "test-reviewer"):
-                    alt = next(a for a in rows[key]["alternatives"] if a["model"] == "gpt-6.1-terra")
-                    self.assertEqual(alt["bases"], ["benchmark"])
-                    self.assertEqual(alt["values"], dict(self.defaults[key], model="gpt-6.1-terra"))
-                self.assertFalse(rows["reviewer.stronger"]["alternatives"])
-                self.assertFalse(rows["discovery"]["alternatives"])
-                self.assertFalse(rows["task"]["alternatives"])
+                self.assertTrue(all(row["proposed"] is None for row in rows.values()))
+                offers = [(row["key"], alt) for row in rows.values() for alt in row["alternatives"]]
+                self.assertEqual([(key, alt["values"]) for key, alt in offers],
+                                 [("coder", values)] if expected else [])
+                if expected:
+                    self.assertEqual(offers[0][1]["bases"], ["benchmark"])
+                rc, out, err = self.cli("propose", "--review", "--draft", "--offline")
+                self.assertEqual(rc, 0 if expected else 3, out + err)
+                if not expected:
+                    self.assertFalse(self.machine(out, "PROPOSAL"))
+                else:
+                    doc = self.frozen(out)
+                    row = next(r for r in doc["draft"]["rows"] if r["route"] == "coder")
+                    self.assertEqual((row["values"], row["basis"], row["decision"]), (values, "benchmark", "open"))
+                    self.assertEqual(doc["selected"], [])
+                    rc, out, err = self.cli("apply", "--proposal-id", doc["proposal_id"])
+                    self.assertEqual(rc, 4, out + err)
+                self.assertEqual(self.protected_bytes(), before)
+
+    def test_one_sided_board_discloses_missing_model_or_effort_in_draft_options(self):
+        self.markdown = self.live_prices(new=5, cheap=15)
+        coder = self.mod.ROUTES.index(self.mod.ROUTE_BY_KEY["coder"]) + 1
+        current = (SOL, "medium", "71%", "2026-10-19")
+        candidate = (NEW, "medium", "82%", "2026-11-05")
+        before = self.protected_bytes()
+        for missing, rows in ((NEW, (current, (NEW, "xhigh", "84%", "2026-11-06"))),
+                              (SOL, (candidate,))):
+            with self.subTest(missing=missing):
+                Path(self.paths.benchmarks).unlink(missing_ok=True)
+                self.benchmark_pages[BOARD_PAGE + ".md"] = board_fixture(rows)
+                ctx = self.context()
+                row = self.rows(ctx)["coder"]
+                alt = next(a for a in row["alternatives"] if a["model"] == NEW)
+                self.assertEqual(alt["bases"], ["saving"])
+                self.assertEqual(alt["benchmark"]["counted"], [])
+                entry = next(e for e in alt["benchmark"]["fresh"] if e["source_kind"] == "board")
+                self.assertFalse(entry["setup_matches"])
+                seen = SOL if missing == NEW else NEW
+                self.assertEqual(entry["efforts"], {seen: "medium", missing: None})
+                self.assertEqual(entry["requested_efforts"], {SOL: "medium", NEW: "medium"})
+                metric, = entry["metrics"]
+                self.assertEqual((metric["current"], metric["candidate"]),
+                                 (71.0, None) if missing == NEW else (None, 82.0))
+                self.assertFalse(metric["counted"])
+
+                rc, out, err = self.cli("propose", "--review", "--draft", "--offline")
+                self.assertEqual(rc, 0, out + err)
+                doc = self.frozen(out)
+                rc, out, err = self.cli("draft", "--proposal-id", doc["proposal_id"], "--do", "o %d" % coder)
+                self.assertEqual(rc, 0, out + err)
+                text = " ".join(out.split())
+                self.assertIn(BOARD_PAGE, text)
+                self.assertIn("%s: no usable row at this route's level 'medium'" % missing, text)
+                self.assertIn("%s 'medium'" % seen, text)
+                self.assertIn("nothing is compared for this route (context only", text)
+                self.assertNotIn("compared at %s 'medium' vs %s 'medium'" % (SOL, NEW), text)
+                self.assertNotIn("same levels as this route", text)
+                self.assertEqual(self.protected_bytes(), before)
 
     def test_compact_first_has_scores_sources_setup_caveats_and_no_full_report(self):
+        self.benchmark_efforts.update({SOL: "medium", NEW: "medium"})
         doc, out = self.offered()
         self.assertNotIn("===== Details (full report) =====", out)
         self.assertNotIn("Reasons and evidence:", out)
         self.assertNotIn("Official rates (Default tier", out)
         self.assertLess(out.index("Current routes"), out.index("Options —"))
-        for text in ("BenchLeader", "BenchLM", "70%", "80%", "86%", "page updated 2026-11-16",
-                     "compared at gpt-6.1-sol 'xhigh'", "reasoning effort and harness not stated",
+        compact = " ".join(out.split())
+        for text in ("BenchLeader", "BenchLM", "71%", "82%", "86%", "page updated 2026-11-16",
+                     "compared at gpt-6.1-sol 'medium'", "reasoning effort and harness not stated",
                      "same levels as this route", "not independent confirmation", "no average, overall winner",
                      "not proof of", "different directions", "composite scores disagree",
-                     "NOT comprehensive", "official $/1M", "not your bill"):
-            self.assertIn(text, out)
+                     "NOT comprehensive", "official $/1M", "not your bill",
+                     "FrontierCode 2.0 [Artificial Analysis]", "results dated 2026-10-19 / 2026-11-05"):
+            self.assertIn(text, compact)
+        self.assertIn(BOARD_PAGE, out)
         for pair in self.b.PAIRS:
             self.assertIn(pair["page"], out)
         for route in self.mod.ROUTES:
@@ -3622,6 +4043,24 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         rc, out, err = self.cli("propose", "--review", "--details")
         self.assertEqual(rc, 3, out + err)
         self.assertLess(out.index("Current routes"), out.index("===== Details (full report) ====="))
+
+    def test_details_explain_test_review_limit_and_cite_non_offered_vendor_result(self):
+        doc, _ = self.offered()
+        self.assertFalse(any(a["route"] == "test-reviewer" for a in doc["alternatives"]))
+        rc, out, err = self.cli("details", "--proposal-id", doc["proposal_id"])
+        self.assertEqual(rc, 0, out + err)
+        section = out.split("\n  test-reviewer: ", 1)[1].split("\n  task (built-in): ", 1)[0]
+        section = " ".join(section.split())
+        for token in ("nothing counts for the test-reviewer route",
+                      "no reviewed benchmark measures test-coverage review",
+                      "test-writing (SWE Atlas) and terminal (Terminal-Bench) scores are NOT test-review benchmarks",
+                      "MultiAI", "Terminal-Bench 4.0", "43%", "41.8%", "OpenAI",
+                      "vendor-reported, NOT independent", "published 2026-10-27",
+                      "review on 2026-12-02", "same levels as this route", "never counted",
+                      "https://multiai.co/blog/gpt-6-1-terra-vs-sonnet-5-5"):
+            self.assertIn(token, section)
+        self.assertIn("Artificial Analysis (states that it runs every evaluation independently)",
+                      " ".join(out.split()))
 
     def test_details_on_expired_or_tampered_proposal_never_deletes_or_repairs_it(self):
         for failure in ("expired", "tampered"):
@@ -3677,7 +4116,7 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
                 self.assertEqual(rc, 3, out + err)
                 self.assertEqual(self.benchmark_fetches, [])
                 self.assertEqual(Path(self.paths.benchmarks).read_bytes(), before)
-                self.assertIn("4 of 4 reviewed comparison pages fresh", out)
+                self.assertIn("5 of 5 reviewed live pages fresh", out)
 
     def test_stale_future_and_malformed_comparisons_cannot_offer_premium_options(self):
         for age in (DAY + 1, -1):
@@ -3696,20 +4135,31 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         self.assertIn("cache is invalid", out)
 
     def test_benchmark_cannot_override_category_context_pins_price_or_exact_effort_gates(self):
-        self.benchmark_efforts.update({"gpt-6.1-sol": "medium", NEW: "medium"})
-        for change in ("category", "context", "effort", "price", "pin", "stale-docs"):
+        # Keep the coding role and model/effort pair, but request its optional
+        # long context to exercise the extended-context eligibility gate too.
+        original = self.routing.read_text()
+        start, rest = original.split("  coder:\n", 1)
+        coder, end = rest.split("  senior-coder:\n", 1)
+        self.write(self.routing, start + "  coder:\n" + coder.replace("context_tier: default", "context_tier: long_context")
+                   + "  senior-coder:\n" + end)
+        self.assertTrue(any(a["model"] == NEW for a in self.rows(self.context())["coder"]["alternatives"]))
+        for change in ("category", "task-area", "context", "effort", "price", "pin", "stale-docs", "unavailable"):
             with self.subTest(change=change):
                 # Restore fixture inputs only; do not repair implementation state.
                 self.config["verified_capabilities"]["models"][NEW] = {
                     "reasoning_levels": ["low", "medium", "high", "xhigh"]}
                 self.config.pop("pins", None)
+                self.doc_facts[NEW]["task_area"] = "Fixture coding"
                 self.doc_facts[NEW]["one_million_context"] = "Supported"
                 self.markdown = self.live_prices(new=12, cheap=15, new_long=18)
                 self.catalog["expires_on"] = "2026-12-15"
+                self.config["available_models"]["models"] = list(self.ids)
                 if change == "category":
                     self.markdown = self.markdown.replace(
                         ("| %s | GA | Powerful" % NEW).encode(),
                         ("| %s | GA | Lightweight" % NEW).encode())
+                elif change == "task-area":
+                    self.doc_facts[NEW]["task_area"] = "Unrelated fixture area"
                 elif change == "context":
                     self.doc_facts[NEW]["one_million_context"] = "Not supported"
                 elif change == "effort":
@@ -3718,26 +4168,31 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
                     self.markdown = b"\n".join(line for line in self.markdown.splitlines()
                                               if not line.startswith(("| %s |" % NEW).encode()))
                 elif change == "pin":
-                    self.config["pins"] = {"planner": {"model": self.defaults["planner"]["model"]}}
+                    self.config["pins"] = {"coder": {"model": SOL}}
+                elif change == "unavailable":
+                    self.config["available_models"]["models"].remove(NEW)
                 else:
                     self.catalog["expires_on"] = "2026-11-15"
                 self.save_config()
                 self.save_catalog()
                 ctx = self.context({"supported_models": 4 * DAY, "model_comparison": 4 * DAY}
                                    if change == "stale-docs" else None)
-                row = self.rows(ctx)["planner"]
+                row = self.rows(ctx)["coder"]
                 self.assertFalse(any(a["model"] == NEW for a in row["alternatives"]), row)
                 self.assertIsNone(row["proposed"])
 
-    def test_long_context_saving_requires_both_tiers_even_with_benchmark_support(self):
-        self.benchmark_efforts.update({"gpt-6.1-sol": "medium", NEW: "medium"})
+    def test_long_context_saving_requires_both_tiers_and_no_borrowed_coding_support(self):
+        self.doc_facts[SOL]["copilot_cli_client"] = "Not included"
         self.markdown = self.live_prices(new=5, cheap=15, new_long=18)
         rows = self.rows(self.context())
         planner = next(a for a in rows["planner"]["alternatives"] if a["model"] == NEW)
         coder = next(a for a in rows["coder"]["alternatives"] if a["model"] == NEW)
         self.assertNotIn("saving", planner["bases"])
-        self.assertIn("benchmark", planner["bases"])
+        self.assertEqual(planner["bases"], ["official"])
+        self.assertEqual(planner["benchmark"]["verdict"], "none")
         self.assertIn("saving", coder["bases"])
+        self.assertNotIn("benchmark", coder["bases"], "savings are not marketed as benchmark-backed")
+        self.assertEqual(coder["benchmark"]["verdict"], "favours")
         self.assertEqual((planner["cost"], planner["long_cost"]), (5, 18))
         self.mod.number_alternatives(list(rows.values()))
         rendered = "\n".join(self.mod.render_options(self.mod.build_context(self.paths, NOW),
@@ -3748,9 +4203,9 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
     def test_only_explicit_selection_changes_one_route_then_apply_and_replay_refuses(self):
         before = self.protected_bytes()
         doc, _ = self.offered()
-        selected, out = self.select_option(doc, "tester")
-        self.assertEqual(selected["route_changes"], ["tester"])
-        self.assertEqual(selected["overrides"], {"tester": dict(self.defaults["tester"], model=NEW)})
+        selected, out = self.select_option(doc, "coder")
+        self.assertEqual(selected["route_changes"], ["coder"])
+        self.assertEqual(selected["overrides"], {"coder": dict(self.defaults["coder"], model=NEW)})
         self.assertEqual(selected["created_epoch"], doc["created_epoch"])
         self.assertEqual(selected["expires_epoch"], doc["expires_epoch"])
         self.assertNotEqual(selected["seal"], doc["seal"])
@@ -3760,8 +4215,8 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         rc, out, err = self.cli("apply", "--proposal-id", selected["proposal_id"], now=NOW + 2)
         self.assertEqual(rc, 0, out + err)
         state = self.read_json(self.paths.state)
-        self.assertEqual(set(state["overrides"]), {"tester"})
-        self.assertEqual(state["overrides"]["tester"]["model"], NEW)
+        self.assertEqual(set(state["overrides"]), {"coder"})
+        self.assertEqual(state["overrides"]["coder"]["model"], NEW)
         self.assertEqual(self.read_json(self.paths.user_config), self.config)
         self.assertEqual((len(self.fetches), len(self.docs_fetches), len(self.benchmark_fetches)), fetched)
         after = self.routing_bytes()
@@ -3777,17 +4232,17 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         doc, out = self.offered()
         self.assertEqual(self.machine(out, "CHECK"), [])
         self.assertEqual(self.machine(out, "LEVEL"), [])
-        selected, out = self.select_option(doc, "tester")
-        self.assertEqual(self.machine(out, "CHECK"), [[NEW, "tester"]])
-        self.assertEqual(self.machine(out, "LEVEL"), [[NEW, "xhigh"]])
+        selected, out = self.select_option(doc, "coder")
+        self.assertEqual(self.machine(out, "CHECK"), [[NEW, "coder"]])
+        self.assertEqual(self.machine(out, "LEVEL"), [[NEW, "medium"]])
         rc, out, err = self.cli("review", "--proposal-id", selected["proposal_id"],
                                 "--available-all", now=NOW + 1)
         self.assertEqual(rc, 0, out + err)
         checked = self.frozen(out)
         self.assertEqual(self.machine(out, "CHECK"), [])
-        self.assertEqual(self.machine(out, "LEVEL"), [[NEW, "xhigh"]])
+        self.assertEqual(self.machine(out, "LEVEL"), [[NEW, "medium"]])
         rc, out, err = self.cli("review", "--proposal-id", checked["proposal_id"],
-                                "--level", NEW + ":xhigh=yes", now=NOW + 2)
+                                "--level", NEW + ":medium=yes", now=NOW + 2)
         self.assertEqual(rc, 0, out + err)
         completed = self.frozen(out)
         self.assertEqual(self.machine(out, "REVIEW"), [["complete"]])
@@ -3801,7 +4256,7 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         self.config.pop("available_models")
         self.save_config()
         doc, _ = self.offered()
-        selected, _ = self.select_option(doc, "tester")
+        selected, _ = self.select_option(doc, "coder")
         before = self.protected_bytes()
         rc, out, err = self.cli("apply", "--proposal-id", selected["proposal_id"])
         self.assertEqual(rc, 4, out + err)
@@ -3816,9 +4271,9 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         for rejection in ("availability", "effort"):
             with self.subTest(rejection=rejection):
                 doc, _ = self.offered()
-                selected, _ = self.select_option(doc, "tester")
+                selected, _ = self.select_option(doc, "coder")
                 flags = ("--unavailable", NEW) if rejection == "availability" else (
-                    "--available-all", "--level", NEW + ":xhigh=no")
+                    "--available-all", "--level", NEW + ":medium=no")
                 rc, out, err = self.cli("review", "--proposal-id", selected["proposal_id"],
                                         *flags, now=NOW + 1)
                 self.assertEqual(rc, 3, out + err)
@@ -3831,7 +4286,7 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
 
     def test_benchmark_cache_changes_or_expiry_refuse_select_review_apply_without_fetch(self):
         for command in ("select", "review", "apply"):
-            for mutation in ("metric", "identity", "expiry", "registry", "effort"):
+            for mutation in ("metric", "identity", "expiry", "registry", "effort", "result-date"):
                 with self.subTest(command=command, mutation=mutation):
                     self.config["available_models"] = {"verified_on": "2026-11-16", "models": self.ids}
                     if command == "review":
@@ -3841,16 +4296,18 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
                     self.context(benchmark_age=DAY - 100 if mutation == "expiry" else 0)
                     doc, _ = self.offered("--offline")
                     if command in ("review", "apply"):
-                        doc, _ = self.select_option(doc, "tester", now=NOW)
+                        doc, _ = self.select_option(doc, "coder", now=NOW)
                     if mutation != "expiry":
                         cache = self.read_json(self.paths.benchmarks)
-                        pid = self.b.PAIRS[1]["id"]
+                        pid = self.b.BOARDS[0]["id"]
                         if mutation == "metric":
-                            cache["records"][pid]["metrics"]["terminal_bench"]["values"][NEW]["value"] = 81
+                            cache["records"][pid]["results"][NEW]["medium"]["value"] = 81
                         elif mutation == "identity":
                             cache["records"][pid]["url"] += "?changed"
                         elif mutation == "effort":
-                            cache["records"][pid]["efforts"] = {"gpt-6.1-sol": "medium", NEW: "medium"}
+                            cache["records"][pid]["results"][NEW].pop("medium")
+                        elif mutation == "result-date":
+                            cache["records"][pid]["results"][NEW]["medium"]["published_on"] = "2026-10-20"
                         else:
                             cache["registry"] = "0" * 64
                         self.write_json(self.paths.benchmarks, cache)
@@ -3865,6 +4322,17 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
                     self.assertEqual(self.protected_bytes(), before)
                     self.assertEqual((len(self.fetches), len(self.docs_fetches),
                                       len(self.benchmark_fetches)), calls)
+
+    def test_counting_policy_change_invalidates_cached_proposal_without_fetch(self):
+        doc, _ = self.offered()
+        before = self.protected_bytes()
+        requests = list(self.benchmark_fetches)
+        with mock.patch.object(self.b, "RESULT_MAX_AGE_DAYS", self.b.RESULT_MAX_AGE_DAYS - 1):
+            rc, out, err = self.cli("select", "--proposal-id", doc["proposal_id"], "--choose", "1")
+        self.assertEqual(rc, 4, out + err)
+        self.assertIn("benchmarks changed", err)
+        self.assertEqual(self.benchmark_fetches, requests)
+        self.assertEqual(self.protected_bytes(), before)
 
     def test_tampered_policy_and_old_frozen_v3_are_refused(self):
         for mutation in ("policy", "v3"):
@@ -3883,7 +4351,7 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
 
     def test_frozen_workload_policy_change_refuses_even_when_equal_rates_hide_cost_difference(self):
         doc, _ = self.offered()
-        doc, _ = self.select_option(doc, "tester")
+        doc, _ = self.select_option(doc, "coder")
         before = self.protected_bytes()
         changed_mix = (("input", 0.8), ("cached_input", 0.1), ("cache_write", 0.05), ("output", 0.05))
         with mock.patch.object(self.mod, "WORKLOAD_MIX", changed_mix):
@@ -3897,7 +4365,7 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         for name, value in (("MIN_SAVING_FRACTION", 0.2), ("AVAILABILITY_MAX_AGE_DAYS", 31)):
             with self.subTest(policy=name):
                 doc, _ = self.offered()
-                doc, _ = self.select_option(doc, "tester")
+                doc, _ = self.select_option(doc, "coder")
                 before = self.protected_bytes()
                 with mock.patch.object(self.mod, name, value):
                     rc, out, err = self.cli("apply", "--proposal-id", doc["proposal_id"], now=NOW + 2)
@@ -3943,6 +4411,7 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
 
     def test_width_wraps_without_truncating_names_prices_or_source_urls(self):
         self.benchmark_efforts.update({"gpt-6.1-sol": "medium", NEW: "medium"})
+        self.doc_facts[SOL]["copilot_cli_client"] = "Not included"
         for width in ("40", "80", "140"):
             with self.subTest(width=width), mock.patch.dict(os.environ, {"COLUMNS": width}):
                 doc, out = self.offered()
@@ -3972,6 +4441,7 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
 
     def test_mismatched_benchmark_does_not_block_independent_saving_or_official_option(self):
         self.benchmark_efforts.update({"gpt-6.1-sol": "max", NEW: "max"})
+        self.benchmark_pages[BOARD_PAGE + ".md"] = b"leaderboard unavailable"
         for basis in ("saving", "official"):
             with self.subTest(basis=basis):
                 self.markdown = self.live_prices(new=5 if basis == "saving" else 12, cheap=15)
@@ -4009,25 +4479,28 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         ctx = self.context()
         alt = self.benchmark_alt(ctx, "gpt-6.1-sol", NEW, "xhigh", "xhigh")
         out = "\n".join(self.mod._bench_lines(alt, "xhigh", {}, "", 3))
-        leader, lm = out.split("third-party: BenchLM", 1)
+        leader, lm = " ".join(out.split()).split("third-party: BenchLM", 1)
         self.assertIn("current gpt-6.1-sol 70% · option gpt-6.2-sol 80%", leader)
         self.assertIn("current gpt-6.1-sol 90% · option gpt-6.2-sol 40%", leader)
-        self.assertIn("+4 more metric(s)", leader)
+        self.assertIn("+4 more context-only metric(s)", leader)
         self.assertIn("1 higher for the current model, 2 higher for the option, 0 equal, 1 not comparable", leader)
         self.assertIn("current gpt-6.1-sol 86% · option gpt-6.2-sol 70%", lm)
         self.assertIn("current gpt-6.1-sol 50% · option gpt-6.2-sol 60%", lm)
-        self.assertIn("+1 more metric(s)", lm)
+        self.assertIn("+1 more context-only metric(s)", lm)
         self.assertIn("1 higher for the current model, 0 higher for the option, 0 equal, 0 not comparable", lm)
         self.assertIn("no overall winner", out)
         full = "\n".join(self.mod._bench_lines(alt, "xhigh", {}, "", None))
         self.assertIn("current gpt-6.1-sol 90% · option gpt-6.2-sol 50%", full)
         self.assertIn("not comparable: only one model has a value", full)
-        self.assertNotIn("more metric(s)", full)
+        self.assertNotIn("more context-only metric(s)", full)
 
     def test_reversed_pairs_have_independent_labels_prices_and_repeated_directed_notes(self):
         sonnet, terra = "claude-sonnet-5.5", "gpt-6.1-terra"
         self.markdown = b"\n".join(line.replace(b"$10", b"$5") if line.startswith(
             ("| %s |" % sonnet).encode()) else line for line in self.markdown.splitlines())
+        # A separate official reason can offer the premium review option;
+        # the listed coding/terminal scores can never offer it on review.
+        self.doc_facts[sonnet]["one_million_context"] = "Not supported"
         ctx = self.context()
         all_rows = self.mod.evaluate(ctx)
         self.mod.number_alternatives(all_rows)
@@ -4041,13 +4514,14 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
                          for a in r["alternatives"] if a["model"] == terra)
         last = text[text.index("#%d " % next(a["n"] for r in rows if r["key"] == "test-reviewer"
                                            for a in r["alternatives"] if a["model"] == terra)):]
-        self.assertIn("same comparison, same direction (current %s -> option %s) as option #%d" %
-                      (sonnet, terra, forward_n), last)
+        self.assertIn("same sources, same direction and levels (current %s -> option %s) as option #%d" %
+                      (sonnet, terra, forward_n), " ".join(last.split()))
         for note in ("same levels as this route", "context only", "different directions",
                      "composite scores disagree", "caution:"):
             self.assertIn(note, last)
 
-    def test_repeated_directed_reference_restates_its_own_mismatching_setup(self):
+    def test_differing_route_effort_displays_its_own_setup_not_a_reused_reference(self):
+        self.benchmark_pages[BOARD_PAGE + ".md"] = b"leaderboard unavailable"
         ctx = self.context()
         shown = {}
         first = self.benchmark_alt(ctx, "gpt-6.1-sol", NEW, "xhigh", "xhigh", 7)
@@ -4055,7 +4529,7 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         self.assertIn("same levels as this route", initial)
         later = self.benchmark_alt(ctx, "gpt-6.1-sol", NEW, "medium", "medium", 9)
         text = "\n".join(self.mod._bench_lines(later, "medium", shown, "", 3))
-        self.assertIn("as option #7", text)
+        self.assertNotIn("as option #7", text)
         self.assertIn("this route uses 'medium' -> 'medium'", text)
         self.assertIn("setup differs", text)
         self.assertNotIn("same levels as this route", text)
@@ -4248,6 +4722,10 @@ class TestDraftMapping(LiveRefreshCase):
 
     def fetch_benchmarks(self, url, timeout, max_bytes):
         self.benchmark_fetches.append(url)
+        if url == BOARD_PAGE + ".md":
+            # Keep these transaction tests price-led; no shipped route runs
+            # these two models at max, unlike the focused policy cases.
+            return board_fixture(((SOL, "max", "70%", "2026-10-19"), (NEW, "max", "80%", "2026-11-05")))
         pair = next(p for p in self.b.PAIRS if p["url"] == url)
         # Other/unspecified effort is context only, not evidence of quality.
         return self.benchmark_pages.get(url, comparison_fixture(pair, efforts=("max", "max")))
@@ -4313,7 +4791,9 @@ class TestDraftMapping(LiveRefreshCase):
         self.assertLess(out.index("Draft mapping — every route"), out.index("a = accept all"))
         self.assertIn("Savings (price only)", out)
         self.assertIn("NOT a quality claim", out)
-        self.assertEqual(tuple(map(len, self.calls())), (1, 2, 4))
+        pricing, docs, benchmarks = self.calls()
+        self.assertEqual((len(pricing), len(docs)), (1, 2))
+        self.assertCountEqual(benchmarks, APPROVED_BENCHMARK_URLS)
 
     def test_requested_mapping_is_rendered_as_a_table_not_only_route_blocks(self):
         # User requested a mapping table BEFORE choice, not just a heading
@@ -4370,7 +4850,7 @@ class TestDraftMapping(LiveRefreshCase):
                                         "identity/option columns must not wrap")
                 tables.append(lines[header_index:])
                 self.assertLess(plain.index("Draft mapping — every route"), plain.index("a = accept all"))
-                self.assertIn("blended assumption", plain)
+                self.assertIn("blended assumption", " ".join(plain.split()))
                 for line in out.splitlines():
                     if line.startswith(("DRAFT\t", "PROPOSAL\t")):
                         self.assertNotIn("\x1b", line)
@@ -4688,17 +5168,19 @@ class TestDraftRecommendationPolicy(LiveRefreshCase):
         self.mod.BENCHMARK_FETCHER = self.fetch_benchmarks
         self.markdown = self.live_prices(new=12, cheap=15, new_long=18)
 
-    def source_metrics(self, current="70%", candidate="80%", effort="xhigh", extra=()):
+    def source_metrics(self, current="70%", candidate="80%", effort="medium"):
         # Each subcase changes the fixture page. Remove the preceding case's
         # cache so the real five-minute reuse policy cannot hide that change.
         Path(self.paths.benchmarks).unlink(missing_ok=True)
-        for pair in self.b.PAIRS:
-            if pair["provider"] == "benchleader":
-                self.benchmark_pages[pair["url"]] = comparison_fixture(
-                    pair, efforts=(effort, effort),
-                    values=(("Terminal-Bench", "Terminal-Bench", current, candidate), *extra))
+        self.benchmark_pages[BOARD_PAGE + ".md"] = board_fixture((
+            (SOL, effort, current, "2026-10-19"), (NEW, effort, candidate, "2026-11-05")))
+        pair = next(p for p in self.b.PAIRS if p["provider"] == "benchleader"
+                    and {mid for mid, _ in p["models"]} == {SOL, NEW})
+        self.benchmark_pages[pair["url"]] = comparison_fixture(
+            pair, efforts=(effort, effort),
+            values=(("FrontierCode 2.0 (AA)", "Artificial Analysis", current, candidate),))
 
-    def ranking(self, key="tester", ages=None, benchmark_age=0):
+    def ranking(self, key="coder", ages=None, benchmark_age=0):
         ctx = self.context(ages, benchmark_age)
         row = self.rows(ctx)[key]
         return ctx, row, self.mod.draft_ranking(ctx, row)
@@ -4715,9 +5197,11 @@ class TestDraftRecommendationPolicy(LiveRefreshCase):
         self.mod.number_alternatives(rows)
         text = "\n".join(self.mod.render_draft_options(
             ctx, rows, self.mod.initial_draft(ctx, rows),
-            self.mod.ROUTES.index(self.mod.ROUTE_BY_KEY["tester"]) + 1))
-        for token in ("70%", "80%", "page updated", "same levels", "reference"):
-            self.assertIn(token, text)
+            self.mod.ROUTES.index(self.mod.ROUTE_BY_KEY["coder"]) + 1))
+        for token in ("70%", "80%", "page updated", "same levels", "results dated 2026-10-19 / 2026-11-05",
+                      "result date not stated", "reference"):
+            self.assertIn(token, " ".join(text.split()))
+        self.assertIn(BOARD_PAGE, text)
         cache = self.read_json(self.paths.benchmarks)
         for pair in self.b.PAIRS:
             if "gpt-6.1-sol" in {mid for mid, _ in pair["models"]}:
@@ -4741,22 +5225,30 @@ class TestDraftRecommendationPolicy(LiveRefreshCase):
 
     def test_adverse_and_mixed_comparable_metrics_are_never_automatic_savings(self):
         self.markdown = self.live_prices(new=5, cheap=6)
-        for kind, a, b, extra in (
-            ("adverse", "80%", "70%", ()),
-            ("mixed", "70%", "80%", (("SWE Atlas v1.1", "Scale AI SEAL", "90%", "60%"),)),
-        ):
+        for kind in ("adverse", "mixed"):
             with self.subTest(kind=kind):
-                self.source_metrics(a, b, extra=extra)
-                _, row, ranked = self.ranking()
+                self.source_metrics("80%", "70%")
+                ctx = self.context()
+                if kind == "mixed":
+                    # The reviewed registry currently has one dated board.
+                    # Exercise a separate dated coding run at the comparison
+                    # seam without adding URLs or altering production policy.
+                    source, = ctx["benchmarks"]["boards"].values()
+                    extra = copy.deepcopy(source)
+                    extra["board"]["run"] = "fixture:second-dated-coding-run"
+                    extra["record"]["results"][NEW]["medium"]["value"] = 90
+                    ctx["benchmarks"]["boards"]["fixture-second-dated-coding-run"] = extra
+                row = self.rows(ctx)["coder"]
+                ranked = self.mod.draft_ranking(ctx, row)
                 alt = next(x for x in row["alternatives"] if x["model"] == NEW)
-                self.assertIn("saving", alt["bases"])
+                self.assertEqual(alt["bases"], ["saving"])
                 self.assertEqual(self.mod.draft_evidence(alt)[0], kind)
                 self.assertNotIn(NEW, [x["model"] for x, _ in ranked])
                 self.assertIn("tradeoff", self.mod._not_drafted_text(alt))
 
     def test_wrong_effort_or_stale_results_do_not_sell_quality_or_block_independent_savings(self):
         self.markdown = self.live_prices(new=5, cheap=6)
-        for effort, age in (("max", 0), ("xhigh", 8 * DAY)):
+        for effort, age in (("max", 0), ("medium", 8 * DAY)):
             with self.subTest(effort=effort, age=age):
                 self.source_metrics("80%", "70%", effort)
                 _, _, ranked = self.ranking(benchmark_age=age)
@@ -4819,6 +5311,9 @@ class TestDraftRecommendationPolicy(LiveRefreshCase):
         ranked = self.mod.draft_ranking(ctx, row)
         self.assertEqual(ranked, [])
         cheap["benchmark"]["providers_disagree"] = True
+        self.assertEqual(self.mod.draft_ranking(ctx, row), [],
+                         "composite disagreement cannot break a tie in counted results")
+        cheap["benchmark"].update(verdict="adverse", higher=0, lower=1)
         ranked = self.mod.draft_ranking(ctx, row)
         self.assertEqual([(a["model"], b) for a, b in ranked], [(NEW, "benchmark")])
 

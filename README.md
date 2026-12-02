@@ -577,9 +577,13 @@ helper.
    [BenchLeader](https://www.benchleader.com/methodology) and
    [BenchLM](https://benchlm.ai/score-sources) pages for
    `claude-sonnet-5.5` vs `gpt-6.1-terra` and `gpt-6.1-sol` vs
-   `gpt-6.2-sol`). See [Third-party comparisons](#third-party-comparisons-in-menu-p)
-   below for what is fetched, how it is parsed and its limits. They can
-   make an option *visible*; they never choose, gate or apply anything.
+   `gpt-6.2-sol`, plus BenchLeader's FrontierCode 2.0 leaderboard, whose
+   rows state each model's reasoning effort and result date). See
+   [Third-party comparisons](#third-party-comparisons-in-menu-p) below for
+   what is fetched, how it is parsed, **which results count for which
+   route** and its limits. Counted results can make an option *visible*
+   (and draft it when it is the only one they favour); they never choose,
+   gate or apply anything.
 4. **Draft table first.** The output starts with one line per source
    (official pricing, official docs, third-party pages, your availability
    record, any blocking warning) and then ONE compact numbered table of
@@ -599,21 +603,24 @@ helper.
    route's offered options, so every gate below still applies):
    - **Alignment** — the same model back at the route's shipped
      effort/context (when they drifted);
-   - **Benchmark** — the ONLY option that fresh reviewed third-party
-     metrics measured at this route's exact reasoning levels (stated by
-     the source) score higher on at least one comparable metric and lower
-     on none, with no aggregator disagreement (reference only, never proof
-     of quality);
-   - when no such comparable metric separates the two models (true for
-     most routes today: the pages are measured at other or unstated
-     efforts, so they are context only): **Documented, same price** — an
+   - **Benchmark** — the ONLY option that the **counted** third-party
+     results favour: a benchmark relevant to the route's role, measured at
+     this route's exact reasoning levels (stated by the source), both
+     results dated within 90 days, each underlying run counted once —
+     higher on at least one run and lower on none (reference only, never
+     proof of quality; see
+     [which results count](#third-party-comparisons-in-menu-p));
+   - when no counted result separates the two models (true for most
+     routes today: most pages are measured at other or unstated efforts,
+     carry no result date, or measure another role's work, so they are
+     context only): **Documented, same price** — an
      official documented differentiator at identical official rates (both
      tiers on long_context routes; no price is ever imputed; more
      differentiators first, then model ID), otherwise **Savings (price
      only)** — the cheapest option at least 10% cheaper on official rates,
      a price fact and never a quality claim.
 
-   Options whose comparable metrics favour the current model (adverse) or
+   Options whose counted results favour the current model (adverse) or
    point both ways (mixed), several favoured options, and documented
    advantages at a different price are never drafted automatically — you
    reach them with `o` (labelled as tradeoffs; nothing is ever called best
@@ -657,16 +664,19 @@ helper.
    cheaper** (all of them, not only the cheapest) or, if not, have a
    concrete documented **official differentiator** versus the current model
    (e.g. listed as included for Copilot CLI in the official per-client
-   table when the current model is not) or a **fresh reviewed third-party
-   comparison of that exact pair, measured at this route's reasoning
-   levels** — the page must state both models' effort and it must equal
-   the route's level for the current model and the option — reporting a
-   higher score for it on at least one comparable metric (other metrics may
-   favour the current model; a cheaper option is never "backed" by a
+   table when the current model is not) or **counted third-party results
+   for that exact pair on that route** that favour it — a benchmark that
+   measures the route's role, measured at this route's reasoning levels
+   (the source must state both models' effort and it must equal the
+   route's level for the current model and the option), both results dated
+   within 90 days, each underlying run counted once, at least one higher
+   for the option and none lower (the same verdict the draft uses, so
+   offer and draft agree; a cheaper option is never "backed" by a
    cherry-picked metric). Scores at an unstated or different effort (e.g.
    BenchLeader's `max` columns for a `low`/`high` route, or BenchLM, which
-   states no effort) are shown as context only and never make an option
-   visible. A higher Category, a newer version or a higher price alone is
+   states no effort), without a result date, for another role's work, or
+   from bundled citations are shown as context only and never make an
+   option visible. A higher Category, a newer version or a higher price alone is
    never a reason; such models are listed as "considered" in the details
    view. When an unpinned route's current effort/context differs from its
    shipped baseline (for example after a toolkit update changed the
@@ -957,9 +967,14 @@ prints a `PROPOSAL` id so options can be selected.
 #### Third-party comparisons in menu `p`
 
 - **What is fetched.** Only the exact HTTPS URLs listed in
-  `bin/copilot_model_benchmarks.py` (one reviewed page per provider and
-  model pair; the BenchLeader pages via their published `.md` alternate,
-  BenchLM via `Accept: text/markdown`). No URL is built from your input,
+  `bin/copilot_model_benchmarks.py`: one reviewed comparison page per
+  provider and model pair (`PAIRS`; the BenchLeader pages via their
+  published `.md` alternate, BenchLM via `Accept: text/markdown`) and one
+  reviewed leaderboard page (`BOARDS`: BenchLeader's
+  [FrontierCode 2.0 (AA)](https://www.benchleader.com/benchmarks/aa_frontiercode_20)
+  board, on the same already-reviewed host, because only it states each
+  model's reasoning effort *and* the date of each result — the comparison
+  pages compare at `max` only). No URL is built from your input,
   settings, models or remote content, and no generic URL can be added
   from the command line. The GET happens automatically whenever `p`
   (or `propose`/`preview` without `--offline`) runs; no cookies,
@@ -986,7 +1001,21 @@ prints a `PROPOSAL` id so options can be selected.
   duplicated rows, unknown values and unknown layouts are **unknown**,
   never guessed; a changed layout makes that page unusable with the error
   shown. A value BenchLeader marks as measured at another effort setting,
-  or a score BenchLM marks as estimated, is shown but not comparable.
+  or a score BenchLM marks as estimated, is shown but not comparable. The
+  BenchLeader comparison allowlist also reads the separate **SWE Atlas
+  v1.1: Test Writing** row (Scale AI SEAL). The leaderboard parser checks
+  the canonical URL, the exact title and the exact "Published by" line
+  (Artificial Analysis) and reads, for the four registered models only
+  (`claude-sonnet-5.5`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6.2-sol`),
+  each row's model, stated effort (from the row's own link and label),
+  score and result publication date; a registered model's row in any
+  other shape, a repeated model/effort row or an invalid value or date is
+  unknown — a malformed row makes the model/effort it names unknown even
+  when another, well-formed row exists for it (and every result of that
+  model when its effort cannot be identified); rows about other models
+  have no effect. Only the rows the page shows (its top 60) are seen, and
+  an option is shown as compared only when BOTH models have a usable row
+  at the route's exact levels (a missing row is named as missing).
   Reasoning effort is recorded only where the page states it per column
   (BenchLeader: e.g. `max`); BenchLM states none, so it is "unknown". The
   route's own level is shown next to it, and a mismatch is labelled
@@ -999,7 +1028,89 @@ prints a `PROPOSAL` id so options can be selected.
   *fresh* for 24 h (local policy) — older copies are shown in the details
   view as reference only and never make an option visible. A failed fetch
   keeps the last valid copy and shows the error. A cache written for
-  another parser or registry version is ignored.
+  another parser or registry version is ignored. *Fresh* is about when
+  the copy was **retrieved**; how old a **result** is comes only from the
+  result date the source states for it (a page's own "updated" date —
+  which BenchLeader renews daily — is never used as a result date, and a
+  re-fetch never makes an old result look new).
+- **Which results count (policy v2).** Only *counted* results can make an
+  option visible (basis "benchmark") or draft it; everything else is
+  shown as context with the reason. A result counts for a route only when
+  **all** of these hold:
+  1. the copy is fresh (retrieved < 24 h ago);
+  2. it is a named benchmark that measures the route's role (aggregator
+     composite scores never count — they mix many benchmarks, re-count
+     the same runs and are not role-specific):
+
+     | Benchmark family | Counts for | Measures |
+     | --- | --- | --- |
+     | FrontierCode 2.0 | `coder`, `coder.small_casual`, `senior-coder` | agentic code changes in real repositories, graded on whether a maintainer would merge them |
+     | SWE Atlas v1.1 (overall) | `coder`, `coder.small_casual`, `senior-coder` | real-codebase Q&A, test writing and refactoring combined |
+     | SWE Atlas v1.1: Test Writing | `tester` | writing tests for existing code — **not** test-coverage review |
+     | Terminal-Bench (all variants) | `task` | agentic terminal tasks across many domains |
+
+     No reviewed source measures code review (`reviewer`,
+     `reviewer.stronger`), test-coverage review (`test-reviewer`),
+     planning (`planner`) or read-only discovery (`discovery`): for those
+     routes every score is context only and the output says so (for
+     `test-reviewer` explicitly: test-writing and terminal scores are not
+     test-review benchmarks);
+  3. both values exist on the same row of the same source (same
+     benchmark version), not estimated, duplicated or measured at another
+     effort, and the source names who ran it;
+  4. the source states both models' reasoning effort and it equals the
+     route's levels (current model and option);
+  5. both results carry a stated result date that is not in the future
+     and at most **90 days** old (a conservative policy: older or undated
+     results are context only — so today only the leaderboard, whose rows
+     carry result dates, can count; the comparison pages state no result
+     date).
+
+  The same underlying run republished by several sources (e.g.
+  Artificial Analysis' FrontierCode 2.0 on the comparison page and on the
+  leaderboard) counts **once**; if any fresh source — even an undated,
+  context-only row — states a different value for the same run, model and
+  reasoning effort, nothing about that run at that effort counts
+  (disclosed; such a row can only refute, never qualify, a result). The verdict over the counted runs
+  is *favours* (at least one higher for the option, none lower — the only
+  case that offers/drafts it), *adverse*, *mixed* (both shown as tradeoffs)
+  or *none*. Every option, and every candidate that was considered but not
+  offered (details view), shows the "counted:" line first, then each
+  source with provenance, page date, fetch age, the measured setup
+  (evaluator, harness, attempts, judge where known), each score in the
+  direction current → option with its result dates and whether it counted
+  or why it is context only.
+- **Bundled citations (never counted).** `RESEARCH` in the module holds a
+  tiny reviewed list of citations that cannot be fetched safely as
+  structured data. They are shown next to their exact model pair with
+  their publication date and age (never renewed), the date they were
+  reviewed, the evaluator and whether it is independent, and the stated
+  setup — and they never count. Today: MultiAI (27 Oct 2026) quoting
+  OpenAI's launch charts — Terminal-Bench 4.0 at `high`: Claude Sonnet 5.5
+  43.0%, GPT-6.1 Terra 41.8% — vendor-reported by OpenAI (which also ran
+  the competitor), secondhand, harness not stated.
+- **What this can realistically suggest today.** The verified, counted
+  evidence is Artificial Analysis' FrontierCode 2.0 (independent; its
+  Stirrup harness, 3 attempts per task, up to 500 turns, GPT-6 Luna judge;
+  republished with per-row effort and result date by BenchLeader) for the
+  four registered models at matching efforts — e.g. `gpt-6.1-sol` →
+  `gpt-6.2-sol` at `medium` (33.4% → 41.4%) or `xhigh` (38.5% → 42.8%), as
+  published on 2 Dec 2026 — so on the shipped `coder` route
+  (`gpt-6.1-sol` `medium`) `gpt-6.2-sol` `medium` can be offered/drafted on
+  the "benchmark" basis if it passes every official gate (task area,
+  pricing, your `/model` availability and level answers). It counts only
+  on the implementation routes (`coder`, `coder.small_casual`,
+  `senior-coder`; `senior-coder`'s shipped `claude-opus-5.5` is not a
+  registered leaderboard model) and only while both
+  results are within 90 days (the `gpt-6.1-sol` results are dated
+  2026-09-29, so they stop counting after 2026-12-28 unless republished
+  with a new result date). The `tester` route (shipped at `gpt-6.1-sol`
+  `xhigh`) has no counted evidence: FrontierCode measures code changes,
+  not test writing, and the only test-writing row (SWE Atlas) is at `max`
+  without a result date. `reviewer` and `test-reviewer` have none by
+  design. FrontierCode scores are republished by BenchLeader and not
+  cross-checked against Artificial Analysis' own chart (not
+  machine-readable).
 - **Use and limits.** A comparison is shown for an option only when it
   covers exactly the current model and the option, always in that
   direction (a reversed pair is shown in full again, never as a reference
@@ -1052,9 +1163,19 @@ prints a `PROPOSAL` id so options can be selected.
      still to confirm: its availability in /model and reasoning level 'medium' — asked only if you select it
   ```
 
-  To add a pair, a maintainer adds a reviewed entry to `PAIRS` (and, for a
-  new provider, a parser and metric allowlist) — that changes the registry
-  digest, so older caches and proposals are ignored/refused.
+  (Lines added by policy v2 before each source: `counted: nothing counts
+  for the planner route (...); no reviewed benchmark measures
+  implementation planning; every score here is context only`, a
+  `measured:` line per source, and `— context only: <reason>` or
+  `— COUNTED for this route (...)` after each metric.)
+
+  To add a pair, board or citation, a maintainer adds a reviewed entry to
+  `PAIRS`, `BOARDS` or `RESEARCH` (and, for a new provider, a parser and
+  metric allowlist with an evaluation identity in `METRIC_EVALS`); a
+  change of role relevance goes into `FAMILIES`/`ROLE_NOTES`. Any of these
+  changes the registry digest (which also binds the policy version and the
+  90-day cap), so older caches are ignored and sealed proposals are
+  refused as stale.
 
 ### Context metrics (new copilot-s sessions only)
 
