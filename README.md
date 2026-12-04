@@ -231,7 +231,7 @@ unfinished uninstall is pending (see [Uninstall / update](#uninstall--update)).
 
 ```bash
 copilot-s                     # list sessions relevant to the current directory
-copilot-s --all               # list every session, across all directories
+copilot-s --all               # list sessions across all directories
 copilot-s --report ABC-123    # print/regenerate the cumulative usage report for a task
 copilot-s --task ABC-123      # alias for --report (kept for convenience; --report is
                                # the canonical/documented flag name for this toolkit)
@@ -243,6 +243,13 @@ copilot-s --session-report ID  # read-only per-launch report for a session (neve
 From the session list you can resume, rename, or delete sessions
 (single/range/multi-select). On exiting a `copilot` session you'll be
 prompted to keep, rename, or delete it.
+
+Local and all-directory lists hide sessions whose recorded working
+directory is `~/.copilot` or a subdirectory. The filter uses the plain
+or quoted `cwd` in `workspace.yaml`, not the list location set by menu
+`m`. It resolves symlink aliases and can recognize paths that no longer
+exist. An unknown working directory leaves the session visible. The
+filter does not remove session data or index entries.
 
 New sessions prompt for a name and pass it to Copilot's native `--name`
 option, so it applies during the session, not just after exit. Blank input

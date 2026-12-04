@@ -884,6 +884,219 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
             (quit_prompt, "q\n"),
         ]
 
+    def test_all_sessions_hides_internal_workspaces_without_skipping_index_import(self):
+        internal = Path(self.home, ".copilot")
+        # A recorded workspace need not still exist.
+        descendant = internal / "retired project" / "nested"
+        prefix_neighbor = Path(self.home, ".copilot-project")
+        prefix_neighbor.mkdir()
+        fixtures = (
+            ("internal-root", "Exact internal root", internal),
+            ("internal-descendant", "Nested internal workspace", descendant),
+            ("prefix-neighbor", "Similar prefix project", prefix_neighbor),
+        )
+        original_files = {}
+        for session_id, title, cwd in fixtures:
+            directory = Path(self._session(session_id, name=title, cwd=str(cwd)))
+            (directory / "events.jsonl").write_bytes(
+                b'{"type":"user.message","data":{"content":"Retained history"}}\n'
+            )
+            original_files[directory] = {p.name: p.read_bytes() for p in directory.iterdir()}
+
+        quit_menu = [("Select session to resume", "q\n")]
+        output = self._checked_tty(quit_menu, args=["--all"])
+        self.assertIn("All Sessions", output)
+        self.assertIn("Similar prefix project", output)
+        self.assertNotIn("Exact internal root", output)
+        self.assertNotIn("Nested internal workspace", output)
+        self.assertCountEqual(
+            self._session_rows(),
+            [[session_id, title, "2026-10-13T10:00:00Z", str(cwd)]
+             for session_id, title, cwd in fixtures],
+        )
+        index = Path(self.sessions_file)
+        imported = index.read_bytes()
+
+        output = self._checked_tty(quit_menu, cwd=str(internal))
+        self.assertIn("No sessions for current directory. Showing all.", output)
+        self.assertNotIn("Exact internal root", output)
+        output = self._checked_tty(quit_menu, cwd=str(prefix_neighbor))
+        self.assertIn("Similar prefix project", output)
+        self.assertEqual(index.read_bytes(), imported)
+        for directory, files in original_files.items():
+            self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, files)
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_session_lists_normalize_home_and_workspace_aliases(self):
+        home = Path(self.home).resolve()
+        internal = home / ".copilot"
+        home_alias = home / "home alias"
+        home_alias.symlink_to(home, target_is_directory=True)
+        inward = home / "internal alias"
+        inward.symlink_to(internal, target_is_directory=True)
+        outward = home_alias / ".copilot" / "external alias"
+        outward.symlink_to(self.cwd, target_is_directory=True)
+
+        # Both alias targets exist, but the previously recorded workspace
+        # suffixes no longer do. The external alias must stay visible.
+        fixtures = (
+            ("physical-home-root", "Physical Copilot root", internal, False),
+            ("alias-to-internal", "Alias to removed internal workspace", inward / "old tools", False),
+            ("alias-to-external", "Alias to removed external workspace", outward / "old project", True),
+            ("ordinary-project", "Ordinary local workspace", self.cwd, True),
+        )
+        index = Path(self.sessions_file)
+        original_index = "".join(
+            f"{session_id}|{title}|2026-10-13T10:00:00Z|{self.cwd}\n"
+            for session_id, title, _, _ in fixtures
+        ).encode()
+        index.write_bytes(original_index)
+        original_workspaces = {}
+        for session_id, title, cwd, _ in fixtures:
+            path = Path(self._session(session_id, name=title, cwd=str(cwd)), "workspace.yaml")
+            original_workspaces[path] = path.read_bytes()
+
+        quit_menu = [("Select session to resume", "q\n")]
+        for args in ((), ("--all",)):
+            output = self._checked_tty(quit_menu, env=self._env({"HOME": str(home_alias)}), args=args)
+            for session_id, title, _, visible in fixtures:
+                with self.subTest(args=args, session=session_id):
+                    self.assertEqual(title in output, visible, output)
+        self.assertEqual(index.read_bytes(), original_index)
+        self.assertEqual({p: p.read_bytes() for p in original_workspaces}, original_workspaces)
+
+    def test_all_sessions_hides_single_and_double_quoted_internal_workspaces(self):
+        internal = Path(self.home, ".copilot")
+        single_path = str(internal / "retired user's tools")
+        double_path = str(internal / 'retired "tool cache"')
+        fixtures = (
+            ("single-quoted", "Single-quoted internal workspace", "'" + single_path.replace("'", "''") + "'"),
+            ("double-quoted", "Double-quoted internal workspace", json.dumps(double_path)),
+        )
+        for session_id, title, yaml_scalar in fixtures:
+            self._session(session_id, name=title, cwd=yaml_scalar)
+        self._session("quoted-external", name="Double-quoted external workspace", cwd=json.dumps(self.cwd))
+
+        output = self._checked_tty([("Select session to resume", "q\n")], args=["--all"])
+        self.assertIn("Double-quoted external workspace", output)
+        indexed_ids = {row[0] for row in self._session_rows()}
+        for session_id, title, _ in fixtures:
+            with self.subTest(session=session_id):
+                self.assertIn(session_id, indexed_ids)
+                self.assertNotIn(title, output)
+
+    def test_session_lists_decode_yaml_cwd_escapes_and_keep_malformed_rows(self):
+        internal = Path(self.home, ".copilot")
+        alias = Path(self.home, "copilot alias")
+        alias.symlink_to(internal, target_is_directory=True)
+        unicode_alias = Path(self.home, "copilot \U0001f680")
+        unicode_alias.symlink_to(internal, target_is_directory=True)
+        # A valid escape must decode to reach the symlink. A malformed
+        # scalar must stay visible even when its prefix looks internal.
+        linked_path = json.dumps(str(alias / "retired project"))
+        internal_path = json.dumps(str(internal / "retired project"))
+        fixtures = (
+            ("bad-hex", "Truncated YAML hex escape",
+             internal_path.replace("retired project", r"retired\x2"), True),
+            ("valid-hex", "Valid YAML hex escape",
+             linked_path.replace(alias.name, r"copilot\x20alias"), False),
+            ("valid-long", "Valid long YAML Unicode escape",
+             linked_path.replace(alias.name, r"copilot\U00000020alias"), False),
+            ("escaped-break", "Valid escaped line continuation",
+             linked_path.replace(alias.name, "copi\\\n    lot alias"), False),
+            ("surrogate-pair", "Valid JSON surrogate pair",
+             json.dumps(str(unicode_alias / "retired project"), ensure_ascii=True), False),
+            ("bad-unknown", "Unknown YAML escape",
+             internal_path.replace("retired project", r"retired\qproject"), True),
+            ("lone-high", "Lone high surrogate",
+             internal_path.replace("retired project", r"retired\uD83D"), True),
+            ("lone-low", "Lone low surrogate",
+             internal_path.replace("retired project", r"retired\uDE80"), True),
+            ("mismatched-pair", "Mismatched surrogate pair",
+             internal_path.replace("retired project", r"retired\uD83D\u0041"), True),
+        )
+        index = Path(self.sessions_file)
+        original_index = "".join(
+            f"{session_id}|{title}|2026-10-13T10:00:00Z|{self.cwd}\n"
+            for session_id, title, _, _ in fixtures
+        ).encode()
+        index.write_bytes(original_index)
+        original_workspaces = {}
+        for session_id, title, scalar, _ in fixtures:
+            path = Path(self._session(session_id, name=title, cwd=scalar), "workspace.yaml")
+            original_workspaces[path] = path.read_bytes()
+
+        quit_menu = [("Select session to resume", "q\n")]
+        for args in ((), ("--all",)):
+            output = self._checked_tty(quit_menu, args=args)
+            for session_id, title, _, visible in fixtures:
+                with self.subTest(args=args, session=session_id):
+                    self.assertEqual(title in output, visible, output)
+        self.assertEqual(index.read_bytes(), original_index)
+        self.assertEqual({p: p.read_bytes() for p in original_workspaces}, original_workspaces)
+
+    def test_session_lists_follow_recorded_workspace_in_both_reclassification_directions(self):
+        internal = Path(self.home, ".copilot")
+        hidden = Path(self._session(
+            "moved-out", name="Internal workspace listed outside", cwd=str(internal / "tools"),
+        ), "workspace.yaml")
+        visible = Path(self._session(
+            "move-in", name="External project listed inside",
+        ), "workspace.yaml")
+        original_workspaces = {p: p.read_bytes() for p in (hidden, visible)}
+        index = Path(self.sessions_file)
+        # An internal session moved out before this filter was introduced.
+        moved_out = f"moved-out|Internal workspace listed outside|2026-10-13T10:00:00Z|{self.cwd}\n"
+        move_in = "move-in|External project listed inside|2026-10-13T10:00:00Z|"
+        index.write_text(moved_out + move_in + self.cwd + "\n", encoding="utf-8")
+
+        quit_menu = [("Select session to resume", "q\n")]
+        output = self._checked_tty(quit_menu)
+        self.assertIn("External project listed inside", output)
+        self.assertNotIn("Internal workspace listed outside", output)
+
+        output = self._checked_tty(
+            self._reclassify_actions("~/.copilot", quit_prompt=self.EMPTY_LOCAL_PROMPT),
+        )
+        self.assertIn(f"New list location:      {internal}", output)
+        self.assertNotIn("Internal workspace listed outside", output)
+        moved_index = (moved_out + move_in + str(internal) + "\n").encode()
+        self.assertEqual(index.read_bytes(), moved_index)
+
+        for cwd, args in ((str(internal), ()), (self.cwd, ("--all",))):
+            with self.subTest(cwd=cwd, args=args):
+                output = self._checked_tty(quit_menu, cwd=cwd, args=args)
+                self.assertIn("External project listed inside", output)
+                self.assertNotIn("Internal workspace listed outside", output)
+        self.assertEqual(index.read_bytes(), moved_index)
+        self.assertEqual({p: p.read_bytes() for p in original_workspaces}, original_workspaces)
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_session_lists_keep_indexed_sessions_when_workspace_is_unknown(self):
+        internal = Path(self.home, ".copilot")
+        index = Path(self.sessions_file)
+        original_row = f"unknown-workspace|Unknown workspace|2026-10-13T10:00:00Z|{internal}\n".encode()
+        quit_menu = [("Select session to resume", "q\n")]
+        for metadata in ("missing file", "missing cwd", "unreadable file"):
+            with self.subTest(metadata=metadata):
+                workspace = Path(self._session("unknown-workspace", cwd=str(internal)), "workspace.yaml")
+                index.write_bytes(original_row)
+                if metadata == "missing file":
+                    workspace.unlink()
+                elif metadata == "missing cwd":
+                    workspace.write_text("name: Unknown workspace\n", encoding="utf-8")
+                else:
+                    workspace.chmod(0)
+                    self.addCleanup(workspace.chmod, 0o600)
+                    if os.access(workspace, os.R_OK):
+                        self.skipTest("the test process can read mode-000 metadata")
+
+                for args in ((), ("--all",)):
+                    output = self._checked_tty(quit_menu, cwd=str(internal), args=args)
+                    self.assertIn("Unknown workspace", output)
+                self.assertEqual(index.read_bytes(), original_row)
+        self.assertFalse(os.path.exists(self.copilot_log))
+
     def test_reclassification_changes_only_one_list_row_and_filters_exactly(self):
         destination = Path(self.cwd, "list destination with spaces")
         child = destination / "nested"

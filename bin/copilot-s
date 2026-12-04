@@ -925,6 +925,102 @@ sync_sessions() {
   [[ "$write_ok" == "true" ]]
 }
 
+# --- Hide sessions by recorded workspace, not by their index list location ---
+internal_workspace_ids() {
+  # Read metadata in one pass per listing, decoding only the top-level cwd
+  # scalar as data. The session index and workspace files are never changed.
+  python3 -c '
+import os
+import re
+import sys
+
+# Decode whole escapes so an escaped backslash stays literal. A physical
+# escaped break drops the newline and the next line indentation.
+yaml_escapes = {
+   "0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t",
+   "n": "\n", "v": "\v", "f": "\f", "r": "\r", "e": "\x1b",
+   " ": " ", "\"": "\"", "/": "/", "\\": "\\",
+   "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029",
+}
+escaped_break = r"\n [ \t]*"
+double_quoted_cwd = re.compile(
+    r"\"((?:[^\"\\\x00-\x08\x0a-\x1f]|\\(?:" + escaped_break + r"|.))*)\""
+    r"(?:[ \t]+(?:#.*)?)?$", re.MULTILINE
+)
+yaml_escape = re.compile(
+    r"\\(" + escaped_break + r"|u[dD][89a-bA-B][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+    r"|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)"
+)
+
+def decode_yaml_escape(match):
+   escape = match[1]
+   if escape.startswith("\n"):
+       return ""
+   if len(escape) == 1:
+       if escape not in yaml_escapes:
+           raise ValueError("invalid YAML escape")
+       return yaml_escapes[escape]
+   if len(escape) == 11:
+       # Preserve JSON surrogate-pair support without accepting lone surrogates.
+       high, low = int(escape[1:5], 16), int(escape[7:], 16)
+       return chr(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+   codepoint = int(escape[1:], 16)
+   if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+       raise ValueError("invalid YAML Unicode code point")
+   return chr(codepoint)
+
+def recorded_cwd(workspace):
+    if not os.path.isfile(workspace):
+        return None
+    try:
+        with open(workspace, encoding="utf-8", errors="surrogateescape") as metadata:
+            text = metadata.read()
+    except OSError:
+        return None
+    fields = list(re.finditer(r"^cwd:[ \t]*([^\n]*)", text, re.MULTILINE))
+    if len(fields) != 1:
+        return None
+    field = fields[0]
+    value = field[1].rstrip(" \t")
+    if value.startswith("\""):
+        match = double_quoted_cwd.match(text, field.start(1))
+        if not match:
+            return None
+        try:
+            value = yaml_escape.sub(decode_yaml_escape, match[1])
+        except ValueError:
+            return None
+    elif value.startswith("\x27"):
+        match = re.fullmatch(r"\x27((?:[^\x27]|\x27\x27)*)\x27(?:[ \t]+(?:#.*)?)?", value)
+        if not match:
+            return None
+        value = match[1].replace("\x27\x27", "\x27")
+    else:
+        value = re.split(r"[ \t]+#", value, maxsplit=1)[0]
+    if value.startswith("/") and not any(char in value for char in "\0\r\n"):
+        return value
+    return None
+
+state_dir, home = sys.argv[1:]
+# Best-effort realpath resolves existing symlinks but also normalizes missing
+# suffixes, so an old workspace can still be classified after it is removed.
+internal = os.path.realpath(os.path.join(home, ".copilot"))
+for row in sys.stdin.buffer:
+    session_id = row.rstrip(b"\n").partition(b"|")[0]
+    if not re.fullmatch(rb"[A-Za-z0-9][A-Za-z0-9._-]*", session_id):
+        continue
+    session_id = session_id.decode("ascii")
+    cwd = recorded_cwd(os.path.join(state_dir, session_id, "workspace.yaml"))
+    if cwd is None:
+        continue
+    try:
+        if os.path.commonpath((internal, os.path.realpath(cwd))) == internal:
+            print(session_id)
+    except (OSError, ValueError):
+        continue
+' "$SESSION_STATE_DIR" "$HOME" < "$SESSIONS_FILE"
+}
+
 # --- Display session list ---
 list_sessions() {
   # Import/refresh the index only while holding the lock; if it is busy,
@@ -949,11 +1045,17 @@ list_sessions() {
   FILTERED_FILE=$(mktemp)
 
   local has_entries=false
-  local line id name timestamp cwd
+  local line id name timestamp cwd hidden_ids=""
+  if command -v python3 >/dev/null 2>&1; then
+    hidden_ids=$(internal_workspace_ids) || hidden_ids=""
+  fi
   while IFS= read -r line || [[ -n "$line" ]]; do
     IFS='|' read -r id name timestamp cwd <<< "$line"
     [[ -z "$id" ]] && continue
     if [[ "$SHOW_ALL" == "true" ]] || [[ "$cwd" == "$PWD" ]]; then
+      # Menu m can set the list location independently of the workspace.
+      # If the recorded workspace is unknown, leave the session visible.
+      [[ $'\n'"$hidden_ids"$'\n' == *$'\n'"$id"$'\n'* ]] && continue
       printf '%s\n' "$line" >> "$FILTERED_FILE"
       has_entries=true
     fi
@@ -2760,7 +2862,7 @@ resume/rename/delete, and optional per-task usage reporting.
 
 ${BOLD}Usage:${RESET}
   copilot-s                     List sessions relevant to the current directory
-  copilot-s --all | -a          List every session, across all directories
+  copilot-s --all | -a          List sessions across all directories
   copilot-s --report TASK_ID    Print/regenerate the usage report for a task
   copilot-s --task TASK_ID      Alias for --report
   copilot-s --session-report SESSION_ID
@@ -2770,6 +2872,8 @@ ${BOLD}Usage:${RESET}
   copilot-s --version | -v      Show the version and exit
 
 ${BOLD}Features:${RESET}
+  - Session lists hide sessions whose recorded working directory is
+    ~/.copilot or a subdirectory, regardless of their list location.
   - Copilot launches use Auto with the Balance tier; organization model
     policies may still restrict routing
   - Resume, rename, or delete sessions (single/range/multi-select)
