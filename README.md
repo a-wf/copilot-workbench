@@ -1,10 +1,10 @@
 # copilot-cli-toolkit
 
 Personal-workflow tooling for the [GitHub Copilot CLI](https://github.com/github/copilot-cli):
-a session manager with automatic per-task usage/cost reporting, and a
-7-role multi-agent implementation pipeline (discovery/planner → coder/
-senior-coder → reviewer → tester → test-reviewer) with cost-aware, bounded
-routing — all source/code changes (production source, tests including
+a session manager with automatic per-task usage/cost reporting, and an
+8-role multi-agent implementation pipeline (discovery/planner → one of
+coder / intermediate-coder / senior-coder → reviewer → tester →
+test-reviewer) with cost-aware, bounded routing — all source/code changes (production source, tests including
 tester-authored tests, scripts, Storybook stories, and executable or
 behavior-affecting configuration) receive independent review;
 discovery, planning, and testing remain conditional.
@@ -109,9 +109,11 @@ sessions may need a reload or restart.
   metadata-only run record (exact session link or `unknown`, exit status,
   wall clock, OTEL calls/tokens, a frozen estimated cost). See
   [Per-launch session reports](#per-launch-session-reports).
-- **7-role agent pipeline** — `discovery`, `planner`, `coder`,
-  `senior-coder`, `reviewer`, `tester`, `test-reviewer`, wired together by
-  an orchestrator with explicit task tiers; all source/code changes,
+- **8-role agent pipeline** — `discovery`, `planner`, `coder`,
+  `intermediate-coder`, `senior-coder`, `reviewer`, `tester`,
+  `test-reviewer`, wired together by an orchestrator with explicit task
+  tiers (the three coders are alternative implementers — exactly one per
+  batch, never a chain); all source/code changes,
   including tests, scripts, stories, and behavior-affecting configuration,
   get independent bounded review while discovery, planning, and testing
   remain conditional to avoid duplicated, token-burning work.
@@ -605,7 +607,7 @@ helper.
 4. **Draft table first.** The output starts with one line per source
    (official pricing, official docs, third-party pages, your availability
    record, any blocking warning) and then ONE compact numbered table of
-   all ten routes — the seven custom agents, `coder.small_casual`,
+   all eleven routes — the eight custom agents, `coder.small_casual`,
    `reviewer.stronger` and the built-in `task` route; the row number is the
    route's fixed position and never changes. Each row shows the current
    model + effort (`long` = long_context tier), the **drafted** change or
@@ -1062,8 +1064,8 @@ prints a `PROPOSAL` id so options can be selected.
 
      | Benchmark family | Counts for | Measures |
      | --- | --- | --- |
-     | FrontierCode 2.0 | `coder`, `coder.small_casual`, `senior-coder` | agentic code changes in real repositories, graded on whether a maintainer would merge them |
-     | SWE Atlas v1.1 (overall) | `coder`, `coder.small_casual`, `senior-coder` | real-codebase Q&A, test writing and refactoring combined |
+     | FrontierCode 2.0 | `coder`, `coder.small_casual`, `intermediate-coder`, `senior-coder` | agentic code changes in real repositories, graded on whether a maintainer would merge them |
+     | SWE Atlas v1.1 (overall) | `coder`, `coder.small_casual`, `intermediate-coder`, `senior-coder` | real-codebase Q&A, test writing and refactoring combined |
      | SWE Atlas v1.1: Test Writing | `tester` | writing tests for existing code — **not** test-coverage review |
      | Terminal-Bench (all variants) | `task` | agentic terminal tasks across many domains |
 
@@ -1118,8 +1120,8 @@ prints a `PROPOSAL` id so options can be selected.
   the "benchmark" basis if it passes every official gate (task area,
   pricing, your `/model` availability and level answers). It counts only
   on the implementation routes (`coder`, `coder.small_casual`,
-  `senior-coder`; `senior-coder`'s shipped `claude-opus-5.5` is not a
-  registered leaderboard model) and only while both
+  `intermediate-coder`, `senior-coder`; `senior-coder`'s shipped
+  `claude-opus-5.5` is not a registered leaderboard model) and only while both
   results are within 90 days (the `gpt-6.1-sol` results are dated
   2026-09-29, so they stop counting after 2026-12-28 unless republished
   with a new result date). The `tester` route (shipped at `gpt-6.1-sol`
@@ -1632,6 +1634,7 @@ documented tradeoffs.
 | `discovery` | Read-only mapping of broad/unfamiliar codebase areas before planning or coding starts | `gpt-6-luna` (effort: `low`) |
 | `planner` | Turns an ambiguous/design-heavy task into an ordered implementation plan, consuming discovery's output instead of re-exploring | `gpt-6.1-sol` (effort: `medium`) |
 | `coder` | Routine implementation and targeted fixes: CRUD, UI, standard logic | `gpt-6.1-sol` (effort: `medium`; small/casual route: `gpt-6.1-terra`, `low`) |
+| `intermediate-coder` | Bounded, moderately complex implementation and targeted fixes: multi-file changes following established patterns, bounded async/state handling — an alternative to `coder`/`senior-coder`, never an extra stage | `gpt-6.2-sol` (effort: `high`) |
 | `senior-coder` | Complex implementation and targeted fixes: multi-file architecture, async state, schema/data-model changes, deep structural bugs, new services | `claude-opus-5.5` (effort: `high`) |
 | `reviewer` | One comprehensive review, then up to 3 bounded focused-verification rounds on prior findings/regressions only; never rewrites | `claude-sonnet-5.5` (effort: `high`; Opus for stronger override) |
 | `tester` | Writes and runs tests, only when behavior merits it; bounded test/fix loop (max 3 rounds) | `gpt-6.1-sol` (effort: `xhigh`) |
@@ -1643,8 +1646,8 @@ Routine mechanical shell/git operations use a separate built-in route:
 |---|---|---|
 | `task` (Copilot CLI built-in; not a custom agent) | Executes a safe, bounded shell/git operation such as a known formatter/build/test command or an explicitly requested commit | `gpt-6-luna` (effort: `low`) |
 
-The built-in `task` subagent is not an eighth custom agent: it has no
-`agents/task.agent.md` and `/agent` continues to list the seven custom
+The built-in `task` subagent is not a ninth custom agent: it has no
+`agents/task.agent.md` and `/agent` continues to list the eight custom
 roles above. Delegating to it is a cost-saving operation, even when no
 coding-agent stage is warranted, when the command work is substantial
 enough to pay for the handoff (long build/test runs, verbose formatter
@@ -1700,13 +1703,16 @@ work, step up for design/routing and higher-scrutiny review):
 mechanical task execution; `gpt-6.1-sol` is the quality-first default for
 routine implementation at medium effort and remains on planning and
 testing; `gpt-6.1-terra` at low effort handles the small/casual coder
-route; `claude-sonnet-5.5`
+route; `gpt-6.2-sol` at high effort (default context) handles bounded,
+moderately complex `intermediate-coder` work; `claude-sonnet-5.5`
 handles routine review and the `test-reviewer` coverage gate; and
 `claude-opus-5.5` is reserved for `senior-coder` implementation and the
-stronger reviewer override. Routine coder code changes use
+stronger reviewer override. Routine coder code changes, and
+intermediate-coder changes on tasks that are not complex/high-risk, use
 `claude-sonnet-5.5` at high effort and long context for review;
 senior-coder-authored, complex/high-risk, or unknown-implementation-model
-changes use Opus at high/long-context. `test-reviewer` judges test
+changes use Opus at high/long-context (intermediate-coder authorship alone
+does not). `test-reviewer` judges test
 coverage/trust rather than implementation correctness, so it uses Sonnet
 5.5 to keep Opus reserved for high-risk implementation and correctness
 review.
@@ -1754,11 +1760,15 @@ tester-authored tests), scripts, Storybook stories, and executable or
 behavior-affecting configuration. This requirement applies even if a
 test or configuration change adds no executable behavior. Pure
 prose/docs and mechanical git-only operations are normally exempt. Small code changes therefore include a reviewer
-stage. Only complex/high-risk work typically pulls in discovery,
-`senior-coder`, and `test-reviewer`. There is no
-`fixer` agent: `coder`/`senior-coder` handle their own targeted fixes at
-whichever tier originally implemented the code, so there's no hand-off
-duplication.
+stage. Each batch is implemented by exactly one of `coder` (routine),
+`intermediate-coder` (bounded, moderately complex multi-file or async
+work) or `senior-coder` (genuinely complex/high-risk architecture,
+security or data-integrity work, and escalations); they are alternatives,
+never sequential stages. Only complex/high-risk work typically pulls in
+discovery, `senior-coder`, and `test-reviewer`. There is no
+`fixer` agent: `coder`/`intermediate-coder`/`senior-coder` handle their own
+targeted fixes at whichever tier originally implemented the code, so
+there's no hand-off duplication.
 
 The default handoff order is: implement → run the relevant tests (`tester`
 writes them when new tests are needed; otherwise the built-in `task` route
@@ -1816,7 +1826,7 @@ record of what ran and what was skipped.
 Verify the pipeline is loaded:
 
 ```
-/agent          # lists all 7 custom agents
+/agent          # lists all 8 custom agents
 /env            # shows loaded agents/instructions in detail
 /subagents       # shows/lets you change each agent's assigned model
 ```

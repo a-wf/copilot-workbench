@@ -18,7 +18,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -36,6 +35,7 @@ NOW = datetime(2026, 11, 16, 12, tzinfo=timezone.utc).timestamp()
 DAY = 86400
 CHEAP = "fixture-cheap"
 UNKNOWN = "fixture-unassessed"
+SOL = "gpt-6.1-sol"
 NEW = "gpt-6.2-sol"
 DOC_ONLY = "fixture-docs-only"
 USER_ONLY = "fixture-user-only"
@@ -53,6 +53,7 @@ class RefreshCase(unittest.TestCase):
     # coverage. New balanced/compact tests below use the unadapted defaults.
     TEST_POLICY = "cost-led"
     TEST_DETAILS = True
+    INTERMEDIATE_FIXTURE_BASELINE = None
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="model-refresh-test-")
@@ -86,7 +87,13 @@ class RefreshCase(unittest.TestCase):
         self.pricing.SUPPORT_DIR = str(self.home / "isolated-pricing")
         self.mod.PRICING_MODULE = self.pricing
         self.routing = self.home / "routing.yaml"
-        shutil.copyfile(ROOT / "config" / "agent-routing.yaml", self.routing)
+        routing = (ROOT / "config" / "agent-routing.yaml").read_text(encoding="utf-8")
+        if self.INTERMEDIATE_FIXTURE_BASELINE:
+            routing, count = re.subn(
+                r"(  intermediate-coder:\n    role: [^\n]+\n    copilot: \{ model: )[^,]+",
+                rf"\g<1>{self.INTERMEDIATE_FIXTURE_BASELINE}", routing)
+            self.assertEqual(count, 1)
+        self.write(self.routing, routing)
         self.catalog_path = self.home / "catalog.json"
         os.environ["COPILOT_MODEL_REFRESH_ROUTING"] = str(self.routing)
         os.environ["COPILOT_MODEL_REFRESH_CATALOG"] = str(self.catalog_path)
@@ -234,7 +241,7 @@ class RefreshCase(unittest.TestCase):
         return rows
 
     def assert_no_changes(self, rows, reason=None):
-        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(rows), 11)
         for row in rows.values():
             self.assertIsNone(row["proposed"], row)
             if reason:
@@ -295,7 +302,7 @@ class TestRefreshLifecycle(RefreshCase):
         proposal_id = self.proposal()
         doc = self.read_json(self.paths.proposal)
         self.assertEqual(doc["expires_epoch"] - doc["created_epoch"], 900)
-        self.assertEqual(len(doc["route_changes"]), 10)
+        self.assertEqual(len(doc["route_changes"]), 11)
         self.assertEqual(set(doc["digests"]), {
             "settings", "state", "user_config", "routing", "catalog", "instructions", "effective",
             "verified", "capabilities", "pricing", "benchmarks", "economics"})
@@ -521,7 +528,7 @@ class TestCategoricalSelection(RefreshCase):
         self.markdown = self.make_markdown(baseline=1)
         self.assert_unpriced_current_is_kept({CHEAP}, lambda key: self.defaults[key]["model"])
 
-    def test_all_ten_routes_keep_exact_baseline_effort_and_context(self):
+    def test_all_eleven_routes_keep_exact_baseline_effort_and_context(self):
         rows = self.decisions()
         self.assertEqual(set(rows), set(self.defaults))
         for key, row in rows.items():
@@ -530,6 +537,17 @@ class TestCategoricalSelection(RefreshCase):
         self.assertEqual(rows["coder.small_casual"]["proposed"]["reasoning_effort"], "low")
         self.assertEqual(rows["tester"]["proposed"]["reasoning_effort"], "xhigh")
         self.assertEqual(rows["reviewer.stronger"]["proposed"]["context_tier"], "long_context")
+
+    def test_unassessed_intermediate_baseline_is_kept_without_blocking_other_routes(self):
+        del self.catalog["models"][NEW]
+        self.save_catalog()
+        rows = self.decisions()
+        row = rows["intermediate-coder"]
+        self.assertEqual(row["current"], {
+            "model": NEW, "reasoning_effort": "high", "context_tier": "default"})
+        self.assertIsNone(row["proposed"])
+        self.assertIn("unassessed", row["reason"])
+        self.assertEqual(rows["coder"]["proposed"]["model"], CHEAP)
 
     def test_each_gate_fails_closed_even_for_a_cheap_model(self):
         changes = (
@@ -790,7 +808,7 @@ class TestApplyPinsAndRouting(RefreshCase):
         self.assertEqual(settings["subagents"]["agents"]["unrelated-agent"], {"model": "human-choice"})
         state = self.read_json(self.paths.state)
         doc = self.read_json(self.paths.effective)
-        self.assertEqual(len(doc["routes"]), 10)
+        self.assertEqual(len(doc["routes"]), 11)
         instruction = Path(self.paths.instructions).read_text()
         self.assertNotIn("applyTo", instruction)
         self.assertIn("as the task call's `model`, `reasoning_effort` or `context_tier`", instruction)
@@ -803,7 +821,7 @@ class TestApplyPinsAndRouting(RefreshCase):
         self.assertIn("main session may make a genuinely trivial edit itself", prose)
         self.assertIn("independent review of every code change stays mandatory", prose)
         self.assertNotIn("mandatory delegation to `coder`", prose)
-        self.assertEqual(sum(line.startswith("| `") for line in instruction.splitlines()), 10)
+        self.assertEqual(sum(line.startswith("| `") for line in instruction.splitlines()), 11)
         self.assertNotIn("http", instruction)
         for route in self.mod.ROUTES:
             key = route["key"]
@@ -856,6 +874,149 @@ class TestApplyPinsAndRouting(RefreshCase):
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.live_routes(out)["coder"], {
             "model": "user-config-choice", "reasoning_effort": "OMIT", "context_tier": "OMIT"})
+
+    def test_intermediate_status_and_apply_reset_preserve_existing_overrides(self):
+        route = "intermediate-coder"
+        rc, out, err = self.cli("status", "--instructions")
+        self.assertEqual(rc, 0, out + err)
+        rows = self.live_routes(out)
+        self.assertEqual(list(rows), [
+            "discovery", "planner", "coder", "coder.small_casual", route, "senior-coder",
+            "reviewer", "reviewer.stronger", "tester", "test-reviewer", "task",
+        ])
+        self.assertEqual(rows[route], {
+            "model": NEW, "reasoning_effort": "high", "context_tier": "default"})
+
+        settings = copy.deepcopy(self.initial_settings)
+        settings["subagents"]["agents"].update({
+            route: {"model": "human-intermediate", "effortLevel": "inherit", "contextTier": "default"},
+            "coder": {"model": "human-coder"},
+        })
+        self.write_json(self.paths.settings, settings)
+        self.config["pins"] = {
+            route: {"context_tier": "long_context"},
+            "reviewer.stronger": {"reasoning_effort": "max"},
+        }
+        self.save_config()
+        config_before = Path(self.paths.user_config).read_bytes()
+        expected = {"model": "OMIT", "reasoning_effort": "OMIT", "context_tier": "long_context"}
+        for stage in ("before-apply", "after-apply", "after-reset"):
+            with self.subTest(stage=stage):
+                if stage == "after-apply":
+                    self.apply()
+                    state = self.read_json(self.paths.state)
+                    self.assertNotIn(route, state["overrides"])
+                    self.assertNotIn(route, state["managed_settings"])
+                    instruction = Path(self.paths.instructions).read_text()
+                    self.assertIn("| `intermediate-coder` | OMIT | OMIT | `long_context` |", instruction)
+                    self.assertNotIn("human-intermediate", instruction)
+                elif stage == "after-reset":
+                    rc, out, err = self.cli("reset", "--yes")
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(self.read_json(self.paths.settings), settings)
+                before_status = self.routing_bytes()
+                calls = list(self.fetches)
+                rc, out, err = self.cli("status", "--instructions")
+                self.assertEqual(rc, 0, out + err)
+                rows = self.live_routes(out)
+                self.assertEqual(rows[route], expected)
+                self.assertEqual(rows["coder"]["model"], "OMIT")
+                self.assertEqual(rows["reviewer.stronger"]["reasoning_effort"], "max")
+                self.assertEqual(self.fetches, calls)
+                self.assertEqual(self.routing_bytes(), before_status)
+                self.assertEqual(Path(self.paths.user_config).read_bytes(), config_before)
+                native = self.read_json(self.paths.settings)["subagents"]["agents"]
+                for name in (route, "coder"):
+                    self.assertEqual(native[name], settings["subagents"]["agents"][name])
+
+    def test_ten_route_state_and_instructions_upgrade_preserves_overrides_and_pins(self):
+        route = "intermediate-coder"
+        # Generate the old managed outputs with the ten-route registry and
+        # config in the temporary home. Removing the unassessed new baseline
+        # from the fixture catalog lets the upgrade apply re-sync only.
+        del self.catalog["models"][NEW]
+        self.save_catalog()
+        user_settings = copy.deepcopy(self.initial_settings)
+        user_settings["subagents"]["agents"]["coder"] = {"model": "human-coder"}
+        self.write_json(self.paths.settings, user_settings)
+        self.config["pins"] = {"reviewer.stronger": {"reasoning_effort": "max"}}
+        self.save_config()
+        pins = Path(self.paths.user_config).read_bytes()
+        routing = self.routing.read_bytes()
+        old_routing, removed = re.subn(rb"(?m)^  intermediate-coder:\n(?:    [^\n]+\n)+", b"", routing)
+        self.assertEqual(removed, 1)
+        self.write(self.routing, old_routing)
+        routes = tuple(r for r in self.mod.ROUTES if r["key"] != route)
+        with mock.patch.multiple(self.mod, ROUTES=routes,
+                                 ROUTE_BY_KEY={r["key"]: r for r in routes},
+                                 AGENT_NAMES=tuple(r["agent"] for r in routes if r["kind"] == "agent")):
+            self.apply()
+        old_files = self.routing_bytes()
+        old_state = self.read_json(self.paths.state)
+        old_effective = self.read_json(self.paths.effective)["routes"]
+        old_rows = [line for line in Path(self.paths.instructions).read_text().splitlines()
+                    if line.startswith("| `")]
+        self.assertEqual(len(old_effective), 10)
+        self.assertEqual(len(old_rows), 10)
+        self.assertNotIn(route, old_effective)
+        self.assertEqual(old_state["overrides"]["planner"]["model"], CHEAP)
+        self.assertEqual(old_state["managed_settings"]["planner"]["model"], CHEAP)
+
+        self.write(self.routing, routing)
+        calls = list(self.fetches)
+        rc, out, err = self.cli("status", "--instructions")
+        self.assertEqual(rc, 0, out + err)
+        live = self.live_routes(out)
+        self.assertEqual(live[route], {"model": NEW, "reasoning_effort": "high", "context_tier": "default"})
+        self.assertEqual(live["planner"]["model"], CHEAP)
+        self.assertEqual(live["coder"]["model"], "OMIT")
+        self.assertEqual(live["reviewer.stronger"]["reasoning_effort"], "max")
+        rc, out, err = self.cli("status")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("Drift:", out)
+        self.assertEqual(self.fetches, calls)
+        self.assertEqual(self.routing_bytes(), old_files)
+        self.assertEqual(Path(self.paths.user_config).read_bytes(), pins)
+
+        proposal_id = self.proposal()
+        self.assertEqual(self.read_json(self.paths.proposal)["route_changes"], [])
+        rc, out, err = self.cli("apply", "--proposal-id", proposal_id, now=NOW + 1)
+        self.assertEqual(rc, 0, out + err)
+        upgraded = self.read_json(self.paths.state)
+        self.assertEqual(upgraded["overrides"], old_state["overrides"])
+        self.assertEqual(upgraded["managed_settings"], old_state["managed_settings"])
+        self.assertEqual(Path(self.paths.settings).read_bytes(), old_files[self.paths.settings])
+        self.assertEqual(Path(self.paths.user_config).read_bytes(), pins)
+        effective = self.read_json(self.paths.effective)["routes"]
+        self.assertEqual(effective.pop(route)["values"], live[route])
+        self.assertEqual(effective, old_effective)
+        new_rows = [line for line in Path(self.paths.instructions).read_text().splitlines()
+                    if line.startswith("| `")]
+        new_route_row = "| `intermediate-coder` | `gpt-6.2-sol` | `high` | `default` | shipped default |"
+        self.assertEqual(len(new_rows), 11)
+        self.assertIn(new_route_row, new_rows)
+        self.assertEqual([line for line in new_rows if not line.startswith(f"| `{route}` |")], old_rows)
+        self.assertEqual(upgraded["instructions_sha256"], self.mod.file_sha256(self.paths.instructions))
+
+        rc, out, err = self.cli("reset", "--yes", now=NOW + 2)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.read_json(self.paths.settings), user_settings)
+        self.assertEqual(Path(self.paths.user_config).read_bytes(), pins)
+        reset = self.read_json(self.paths.state)
+        self.assertEqual(reset["overrides"], {})
+        self.assertEqual(reset["managed_settings"], {})
+        effective = self.read_json(self.paths.effective)["routes"]
+        self.assertEqual(set(effective), set(live))
+        self.assertEqual(effective[route]["values"], live[route])
+        self.assertEqual(effective["planner"]["values"], self.defaults["planner"])
+        self.assertIsNone(effective["coder"]["values"]["model"])
+        self.assertEqual(effective["reviewer.stronger"]["values"]["reasoning_effort"], "max")
+        instructions = Path(self.paths.instructions).read_text()
+        self.assertIn(new_route_row, instructions)
+        self.assertIn("| `planner` | `gpt-6.1-sol` | `medium` | `long_context` | shipped default |", instructions)
+        self.assertIn("| `coder` | OMIT | `medium` | `default` |", instructions)
+        self.assertIn("| `reviewer.stronger` | `claude-opus-5.5` | `max` | `long_context` |", instructions)
+        self.assertEqual(reset["instructions_sha256"], self.mod.file_sha256(self.paths.instructions))
 
     def test_post_apply_native_edit_becomes_a_pin_and_reset_keeps_it(self):
         self.apply()
@@ -1563,6 +1724,10 @@ class LiveRefreshCase(RefreshCase):
     extra client columns, and the comparison's Further reading column.
     All transport is injected; no test contacts a public or private service.
     """
+
+    # Keep NEW a replacement candidate for every route in the synthetic
+    # comparison/transaction fixtures. RefreshCase tests the shipped defaults.
+    INTERMEDIATE_FIXTURE_BASELINE = SOL
 
     def setUp(self):
         super().setUp()
@@ -2835,7 +3000,6 @@ class TestProposalScopedReview(LiveRefreshCase):
 
 
 BENCHMARK_HELPER = ROOT / "bin" / "copilot_model_benchmarks.py"
-SOL = "gpt-6.1-sol"
 SONNET = "claude-sonnet-5.5"
 TERRA = "gpt-6.1-terra"
 BOARD_PAGE = "https://www.benchleader.com/benchmarks/aa_frontiercode_20"
@@ -3340,6 +3504,28 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
                 self.assertFalse(self.b.comparison(ctx, SOL, NEW, effort, "medium", "coder")["supports"])
         different_levels = self.b.comparison(ctx, SOL, NEW, "medium", "xhigh", "coder")["counted"]
         self.assertEqual([(r["current"], r["candidate"]) for r in different_levels], [(71.0, 84.0)])
+
+    def test_intermediate_coder_counts_dated_coding_runs_not_test_writing(self):
+        pair = next(p for p in self.b.PAIRS if p["provider"] == "benchleader"
+                    and {mid for mid, _ in p["models"]} == {SOL, NEW})
+        pages = {
+            BOARD_PAGE + ".md": board_fixture((
+                (SOL, "high", "71%", "2026-10-19"), (NEW, "high", "82%", "2026-11-05"))),
+            pair["url"]: comparison_fixture(pair, efforts=("high", "high"), values=(
+                ("SWE Atlas v1.1", "Scale AI SEAL", "70%", "90%"),
+                ("SWE Atlas v1.1: Test Writing", "Scale AI SEAL", "60%", "85%"))),
+        }
+        ctx = self.refreshed(fetcher=lambda url, *args: pages.get(url, b"unavailable"))
+        comp = self.compared(ctx, "high", "intermediate-coder")
+        counted, = comp["counted"]
+        self.assertEqual((comp["verdict"], counted["current"], counted["candidate"]),
+                         ("favours", 71.0, 82.0))
+        pair_entry = next(e for e in comp["fresh"] if e["source_kind"] == "comparison")
+        metrics = {m["key"]: m for m in pair_entry["metrics"]}
+        self.assertTrue(metrics["swe_atlas_11"]["relevant"])
+        self.assertIn("result date not stated", metrics["swe_atlas_11"]["not_counted"])
+        self.assertFalse(metrics["swe_atlas_11_tw"]["relevant"])
+        self.assertFalse(self.compared(ctx, "high", "reviewer")["counted"])
 
     def test_result_age_is_per_result_and_not_page_or_fetch_age(self):
         for age, expected in ((90, True), (91, False), (-1, False), (None, False)):
@@ -4140,9 +4326,9 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         # long context to exercise the extended-context eligibility gate too.
         original = self.routing.read_text()
         start, rest = original.split("  coder:\n", 1)
-        coder, end = rest.split("  senior-coder:\n", 1)
+        coder, end = rest.split("  intermediate-coder:\n", 1)
         self.write(self.routing, start + "  coder:\n" + coder.replace("context_tier: default", "context_tier: long_context")
-                   + "  senior-coder:\n" + end)
+                   + "  intermediate-coder:\n" + end)
         self.assertTrue(any(a["model"] == NEW for a in self.rows(self.context())["coder"]["alternatives"]))
         for change in ("category", "task-area", "context", "effort", "price", "pin", "stale-docs", "unavailable"):
             with self.subTest(change=change):
@@ -4776,7 +4962,7 @@ class TestDraftMapping(LiveRefreshCase):
         self.assertEqual(doc["selected"], [])
         self.assertEqual(doc["overrides"], {})
         self.assertEqual(doc["route_changes"], [])
-        self.assertEqual(self.machine(out, "DRAFT"), [["choose", "10", "0"]])
+        self.assertEqual(self.machine(out, "DRAFT"), [["choose", "11", "0"]])
         for marker in ("CHECK", "LEVEL", "REVIEW", "SELECTED", "ALTERNATIVE", "VERIFY"):
             self.assertEqual(self.machine(out, marker), [], marker)
         section = out.split("Draft mapping — every route", 1)[1].split("Why (short", 1)[0]
@@ -4835,7 +5021,7 @@ class TestDraftMapping(LiveRefreshCase):
                         line[start:starts[c + 1] if c + 1 < len(starts) else None].strip()
                         for c, start in enumerate(starts)
                     ])
-                self.assertEqual(len(groups), 10)
+                self.assertEqual(len(groups), 11)
                 self.assertTrue(any(len(group) > 1 for group in groups), "fixture must exercise wrapping")
                 for i, (route, group) in enumerate(zip(self.mod.ROUTES, groups), 1):
                     cells = [" ".join(line[c] for line in group if line[c]) for c in range(len(headers))]
@@ -4879,7 +5065,7 @@ class TestDraftMapping(LiveRefreshCase):
         self.write_json(self.paths.settings, settings)
         self.before = self.protected_bytes()
         doc, _ = self.draft()
-        doc, _ = self.step(doc, "k 1,2,3,4,5,6,7,8,9,10")
+        doc, _ = self.step(doc, "k 1,2,3,4,5,6,7,8,9,10,11")
         final, out = self.step(doc, "a")
         self.assertEqual(self.machine(out, "DRAFT"), [["final", "0", "0"]])
         self.assertEqual(self.machine(out, "REVIEW"), [["complete"]])
@@ -4901,13 +5087,13 @@ class TestDraftMapping(LiveRefreshCase):
     def test_accept_all_then_verify_and_apply_only_after_separate_confirmation(self):
         first, _ = self.draft()
         accepted, out = self.step(first, "a")
-        self.assertEqual(self.machine(out, "DRAFT"), [["verify", "0", "10"]])
+        self.assertEqual(self.machine(out, "DRAFT"), [["verify", "0", "11"]])
         self.assertEqual(set(accepted["route_changes"]), set(self.defaults))
         self.assertEqual(self.machine(out, "CHECK"), [[NEW, ",".join(self.defaults)]])
         self.assertEqual(self.machine(out, "LEVEL"), [])
         calls = self.calls()
         checked, out = self.answer(accepted, "--available-all")
-        self.assertEqual(self.machine(out, "DRAFT"), [["final", "0", "10"]])
+        self.assertEqual(self.machine(out, "DRAFT"), [["final", "0", "11"]])
         self.assertEqual(self.machine(out, "CHECK"), [])
         self.assert_original(first, checked, evidence=False)
         rc, out, err = self.cli("apply", "--proposal-id", checked["proposal_id"], now=self.clock + 1)
@@ -4973,7 +5159,7 @@ class TestDraftMapping(LiveRefreshCase):
 
     def test_invalid_commands_are_effect_free_and_inspection_is_read_only(self):
         doc, _ = self.draft()
-        for command in ("r", "k", "a 0", "a 11", "a 1,1", "o 1.99", "e", "yes",
+        for command in ("r", "k", "a 0", "a 12", "a 1,1", "o 1.99", "e", "yes",
                         "r 01", "o 1,2", "a; echo unsafe", "r " + "1" * 65):
             with self.subTest(command=command):
                 before = self.whole_home()
@@ -4997,7 +5183,7 @@ class TestDraftMapping(LiveRefreshCase):
 
     def test_keep_everything_then_accept_is_noop_and_removes_proposal(self):
         doc, _ = self.draft()
-        doc, _ = self.step(doc, "k 1,2,3,4,5,6,7,8,9,10")
+        doc, _ = self.step(doc, "k 1,2,3,4,5,6,7,8,9,10,11")
         final, out = self.step(doc, "a", expected_rc=3)
         self.assertIsNone(final)
         self.assertEqual(self.machine(out, "DRAFT"), [["none", "0", "0"]])
@@ -5032,13 +5218,13 @@ class TestDraftMapping(LiveRefreshCase):
         self.assertEqual(revised["draft"]["rows"][0], survivor)
         self.assertEqual(revised["review"]["available"], [CHEAP])
         self.assertEqual(revised["review"]["rejected"], [NEW])
-        self.assertEqual(self.machine(out, "DRAFT"), [["choose", "9", "1"]])
+        self.assertEqual(self.machine(out, "DRAFT"), [["choose", "10", "1"]])
         for row in revised["draft"]["rows"][1:]:
             self.assertEqual(row["values"]["model"], CHEAP)
             self.assertEqual(row["decision"], "open")
         self.assertTrue(all(a["values"]["model"] != NEW for a in revised["alternatives"]))
         accepted, out = self.step(revised, "a")
-        self.assertEqual(self.machine(out, "DRAFT"), [["final", "0", "10"]])
+        self.assertEqual(self.machine(out, "DRAFT"), [["final", "0", "11"]])
         self.assertEqual(self.machine(out, "CHECK"), [], "CHEAP was already checked")
         self.assertEqual(self.calls(), calls)
         self.assert_original(doc, accepted, evidence=False)
@@ -5066,7 +5252,7 @@ class TestDraftMapping(LiveRefreshCase):
         doc, out = self.step(revised, "a")
         self.assertEqual(self.machine(out, "CHECK"), [[CHEAP, "tester"]])
         final, out = self.answer(doc, "--available-all")
-        self.assertEqual(self.machine(out, "DRAFT"), [["final", "0", "10"]])
+        self.assertEqual(self.machine(out, "DRAFT"), [["final", "0", "11"]])
 
     def test_details_uses_cache_and_is_read_only_even_with_tampered_or_expired_draft(self):
         doc, _ = self.draft()
@@ -5113,6 +5299,7 @@ class TestDraftMapping(LiveRefreshCase):
 
     def test_signed_inconsistent_draft_or_selection_fails_closed(self):
         mutations = (
+            ("old-10-row-inventory", lambda d: d["draft"]["rows"].remove(self.row(d, "intermediate-coder"))),
             ("accepted-no-selection", lambda d: d["draft"]["rows"][0].update(decision="accepted")),
             ("open-confirm", lambda d: d["draft"].update(phase="confirm")),
             ("unknown-phase", lambda d: d["draft"].update(phase="final")),
@@ -5131,9 +5318,13 @@ class TestDraftMapping(LiveRefreshCase):
                 doc["seal"] = hmac.new(key, json.dumps(body, sort_keys=True, separators=(",", ":"),
                                                      ensure_ascii=True).encode("ascii"), hashlib.sha256).hexdigest()
                 self.write_json(self.paths.proposal, doc)
+                calls = self.calls()
                 rc, out, err = self.cli("draft", "--proposal-id", doc["proposal_id"], "--do", "a")
                 self.assertEqual(rc, 4, out + err)
+                if kind == "old-10-row-inventory":
+                    self.assertIn("malformed proposal (draft rows)", err)
                 self.assertEqual(self.protected_bytes(), self.before)
+                self.assertEqual(self.calls(), calls)
 
     def test_pins_are_kept_and_not_selectable_or_reproposable(self):
         settings = copy.deepcopy(self.initial_settings)

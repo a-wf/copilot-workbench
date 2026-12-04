@@ -1911,7 +1911,7 @@ MR_DRAFT_PHASE_RE='^(choose|verify|final|none)$'
 MR_COUNT_RE='^[0-9]{1,2}$'
 # Number of routes in the draft table (copilot-model-refresh.py ROUTES): open
 # + accepted rows can never exceed it.
-MR_DRAFT_ROUTES=10
+MR_DRAFT_ROUTES=11
 # One route key (e.g. tester, test-reviewer, coder.small_casual) and one
 # positive option number without leading zeros (1-999).
 MR_ROUTE_RE='^[a-z][a-z0-9_-]{0,39}(\.[a-z][a-z0-9_]{0,39})?$'

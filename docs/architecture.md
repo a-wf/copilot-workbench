@@ -50,7 +50,7 @@ flowchart TB
 ```mermaid
 flowchart LR
     DISC[discovery] -.->|context, optional| P[planner]
-    P -.->|plan, optional| CD["coder or\nsenior-coder"]
+    P -.->|plan, optional| CD["one of: coder,\nintermediate-coder,\nsenior-coder"]
     DISC -.->|context, optional| CD
     CD -->|diff| R[reviewer]
     R -->|approved| T[tester]
@@ -488,11 +488,13 @@ a plain-text pause request and wait for a reply if supported. This is an
 orchestrator instruction, not deterministic CLI enforcement. Small/casual
 implementation retains its automatic coder route, followed by review for
 code changes; simple questions remain direct. There is no
-`fixer` role: `coder`/`senior-coder` apply their own targeted fixes,
-always at the same tier that did the original implementation, so a
+`fixer` role: `coder`/`intermediate-coder`/`senior-coder` apply their own
+targeted fixes, always at the same tier that did the original
+implementation, so a
 review or test failure never restarts work from scratch at a different
 tier. Findings return to the original implementer (`coder`,
-`senior-coder`, or the main session when it authored the change), while
+`intermediate-coder`, `senior-coder`, or the main session when it authored
+the change), while
 the main session must not review its own changes. Tester-authored test
 defects return to `tester`; production-code defects return to the
 original production-code author. A tester adding/editing tests after the
@@ -506,13 +508,23 @@ correctness review of tester-authored code.
 The bounded flow is: `discovery` (read-only, broad/unfamiliar context
 only; `gpt-6-luna`, low effort, long context) and `planner`
 (ambiguity/design only, consumes discovery's output
-instead of re-exploring) feed `coder` (routine CRUD/UI/standard logic;
-writes and fixes production code only) or `senior-coder` (multi-file
-architecture, async state, schema/data-model changes, deep structural
-bugs, new services; writes and fixes production code only). `reviewer`
-uses Sonnet 5.5 high/long-context by default for routine code changes and
-Opus 5.5 high/long-context for senior-coder-authored, complex/high-risk,
-or unknown-implementation-model changes. It does one comprehensive pass,
+instead of re-exploring) feed exactly one implementer per batch — the
+three are alternatives, never sequential stages: `coder` (routine
+CRUD/UI/standard logic; `gpt-6.1-sol`, medium), `intermediate-coder`
+(bounded, moderately complex multi-file changes following established
+patterns and bounded async/state handling; `gpt-6.2-sol`, high, default
+context) or `senior-coder` (multi-file architecture, async state,
+schema/data-model changes, deep structural bugs, new services, security-
+or data-integrity-sensitive work and escalations; `claude-opus-5.5`, high,
+long context). All three write and fix production code only; an
+implementer that finds its batch needs another lane hands the current
+diff over (`coder` → `intermediate-coder`/`senior-coder`,
+`intermediate-coder` → `senior-coder`) instead of a second stage running.
+`reviewer` uses Sonnet 5.5 high/long-context by default for routine code
+changes (including intermediate-coder changes on tasks that are not
+complex/high-risk) and Opus 5.5 high/long-context for
+senior-coder-authored, complex/high-risk, or unknown-implementation-model
+changes. It does one comprehensive pass,
 then at most 3 focused verification rounds checking prior findings,
 regressions, and any newly changed tester-authored code, all within the
 same four-invocation total — never a second broad review or budget reset —
@@ -569,7 +581,7 @@ against current official prices and official model capability docs. It never edi
 layers confirmed local overrides on top of them.
 
 - **Inputs.** Shipped defaults (parsed from `agent-routing.yaml` with a
-  strict minimal YAML-subset parser) for ten routes: the seven agents,
+  strict minimal YAML-subset parser) for eleven routes: the eight agents,
   `coder.small_casual`, `reviewer.stronger`, and the built-in `task`. The
   curated catalog `config/model-role-catalog.json` (installed as
   `~/.copilot/model-role-catalog.json`): official Category, Task area,
@@ -807,7 +819,7 @@ layers confirmed local overrides on top of them.
   availability/level evidence is always reused first; `record-verified`
   remains a separate command.
 - **Draft mapping (`propose --review --draft`, balanced menu `p`).** The
-  first view is ONE compact numbered table of all ten routes (row number =
+  first view is ONE compact numbered table of all eleven routes (row number =
   route order, never renumbered): current values, a DRAFTED change or
   `keep`, blended price change, short basis, number of explicit
   alternatives and status (pinned / kept / draft / ACCEPTED / still to

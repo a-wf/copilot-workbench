@@ -40,7 +40,8 @@ Responsibilities:
   consumes a round unless the user directly asks for it).
 - Never write or run tests yourself, and never implement fixes — route
   missing coverage back to `tester` and implementation bugs back to
-  whichever tier (`coder` or `senior-coder`) implemented the change.
+  whichever tier (`coder`, `intermediate-coder`, or `senior-coder`)
+  implemented the change.
 
 Output format:
 1. **Verdict**: Ready to ship / Needs more tests or fixes / Escalate to
@@ -49,7 +50,8 @@ Output format:
 3. **Findings** (if any): numbered list with description, severity,
    confidence.
 4. **Suggested next step**: e.g., "send back to tester for missing edge
-   case" or "send to coder/senior-coder for bug X" or "done" or "escalate".
+   case" or "send to the original implementer (coder/intermediate-coder/
+   senior-coder) for bug X" or "done" or "escalate".
 
 This is the last stage in the pipeline — if you approve, the task is
 considered complete.

@@ -2579,7 +2579,7 @@ class TestModelRefreshMenu(BaseHomeTestCase):
                 " print('REVIEW\\tcomplete')\n"
                 " print('SELECTED\\t0')\n"
                 " if rc==0 or (rc==3 and alts): print('PROPOSAL\\t'+os.environ.get('REFRESH_ID','0123456789abcdef'))\n"
-                " elif rc==3: print('Final effective routing (kept): ten routes')\n"
+                " elif rc==3: print('Final effective routing (kept): eleven routes')\n"
                 " else: print('fixture propose failed before a final table')\n"
                 " sys.exit(rc)\n"
                 "if args[0]=='select':\n"
@@ -2594,15 +2594,15 @@ class TestModelRefreshMenu(BaseHomeTestCase):
                 " sys.exit(int(os.environ.get('RECORD_RC','3')))\n"
                 "if args[0]=='apply':\n"
                 " rc=int(os.environ.get('APPLY_RC','0'))\n"
-                " print('Final effective routing: ten routes' if rc==0 else 'fixture apply refused before write')\n"
+                " print('Final effective routing: eleven routes' if rc==0 else 'fixture apply refused before write')\n"
                 " sys.exit(rc)\n"
-                "if args[0]=='discard': print('Cancelled; Final effective routing (kept): ten routes')\n"
+                "if args[0]=='discard': print('Cancelled; Final effective routing (kept): eleven routes')\n"
                 "if args[0]=='details': print('Details view: cached synthetic fixture, no fetch or writes'); sys.exit(0)\n"
                 "if args[0]=='status':\n"
                 " rc=int(os.environ.get('STATUS_RC','0'))\n"
                 " if rc: print('fixture status could not read routing'); sys.exit(rc)\n"
                 " if os.environ.get('REAL_STATUS')=='1': real_helper()\n"
-                " print('Current effective routing: ten routes')\n"
+                " print('Current effective routing: eleven routes')\n"
             )
         additions = {
             "COPILOT_MODEL_REFRESH_HELPER": helper, "REFRESH_LOG": self.refresh_log,
@@ -2625,7 +2625,7 @@ class TestModelRefreshMenu(BaseHomeTestCase):
         if proposal_id:
             lines.append("PROPOSAL\t" + proposal_id)
         else:
-            lines.append("Final effective routing (kept): ten routes")
+            lines.append("Final effective routing (kept): eleven routes")
         return {"lines": lines, "rc": rc}
 
     def _review_env(self, steps):
@@ -2666,14 +2666,14 @@ class TestModelRefreshMenu(BaseHomeTestCase):
                 "theme": "user-theme", "subagents": {"agents": {
                     "coder": {"model": "native-status-choice"}}}}))
 
-    def _assert_final_ten_route_table(self, output):
+    def _assert_final_eleven_route_table(self, output):
         section = output.rsplit("Current effective routing:", 1)[1].split(self.PAUSE, 1)[0]
-        labels = ("discovery", "planner", "coder", "coder (small/casual)", "senior-coder",
+        labels = ("discovery", "planner", "coder", "coder (small/casual)", "intermediate-coder", "senior-coder",
                   "reviewer (default)", "reviewer (stronger override)", "tester", "test-reviewer",
                   "task (built-in)")
         rows = [line.strip() for line in section.splitlines()
                 if any(line.lstrip().startswith(label + "  ") for label in labels)]
-        self.assertEqual(len(rows), 10, section)
+        self.assertEqual(len(rows), 11, section)
         for label in labels:
             self.assertEqual(sum(row.startswith(label + "  ") for row in rows), 1, section)
         self.assertIn("native-status-choice", section)
@@ -2808,7 +2808,7 @@ class TestModelRefreshMenu(BaseHomeTestCase):
         self.assertEqual(status, 0, out)
         self.assertIn("Apply did not complete (exit 4)", out)
         self.assertEqual(self._calls()[-1], ["status"])
-        self._assert_final_ten_route_table(out)
+        self._assert_final_eleven_route_table(out)
 
     def test_failed_or_malformed_propose_uses_real_status_for_complete_final_table(self):
         self._native_status_settings()
@@ -2828,7 +2828,7 @@ class TestModelRefreshMenu(BaseHomeTestCase):
                 ])
                 self.assertEqual(status, 0, out)
                 self.assertEqual(self._calls(), [self.LEGACY_PROPOSE, ["status"]])
-                self._assert_final_ten_route_table(out)
+                self._assert_final_eleven_route_table(out)
                 self.assertNotIn("Type 'yes'", out)
                 self.assertFalse(os.path.exists(self.copilot_log))
 
@@ -3446,7 +3446,7 @@ class TestDraftRefreshMenu(BaseHomeTestCase):
     FINAL = "anything else cancels:"
     DRAFT_PROPOSE = ["propose", "--review", "--draft"]
 
-    def reply(self, phase="choose", opened=10, accepted=0, proposal_id="0123456789abcdef",
+    def reply(self, phase="choose", opened=11, accepted=0, proposal_id="0123456789abcdef",
               checks=(), levels=(), rc=0, extra=()):
         lines = ["DRAFT MAPPING: # Route | Current | Draft | Basis | Status",
                  "1 discovery | old-fixture | new-fixture | Savings (price only) | draft"]
@@ -3464,8 +3464,8 @@ class TestDraftRefreshMenu(BaseHomeTestCase):
     def test_default_table_before_acceptance_then_checks_then_exact_yes(self):
         second, third = "2222222222222222", "3333333333333333"
         env = self._review_env([
-            self.reply(), self.reply("verify", 0, 10, second, ("new-fixture",)),
-            self.reply("final", 0, 10, third),
+            self.reply(), self.reply("verify", 0, 11, second, ("new-fixture",)),
+            self.reply("final", 0, 11, third),
         ])
         env.pop("COPILOT_MODEL_REFRESH_POLICY")
         before = self._routing_snapshot()
@@ -3530,11 +3530,11 @@ class TestDraftRefreshMenu(BaseHomeTestCase):
     def test_rejected_shared_model_skips_level_then_returns_to_reaccept_replacement(self):
         ids = ["%016x" % i for i in range(2, 6)]
         env = self._review_env([
-            self.reply(), self.reply("verify", 0, 10, ids[0], ("new-fixture",),
+            self.reply(), self.reply("verify", 0, 11, ids[0], ("new-fixture",),
                                     (("new-fixture", "high"),)),
-            self.reply("choose", 2, 8, ids[1]),
-            self.reply("verify", 0, 10, ids[2], ("replacement-fixture",)),
-            self.reply("final", 0, 10, ids[3]),
+            self.reply("choose", 2, 9, ids[1]),
+            self.reply("verify", 0, 11, ids[2], ("replacement-fixture",)),
+            self.reply("final", 0, 11, ids[3]),
         ])
         status, out = self._scripted_tty(env, [
             (self.EMPTY_PROMPT, "p\n"), (self.TABLE, "a\n"), (self.AVAILABLE, "n\n"),
@@ -3553,7 +3553,7 @@ class TestDraftRefreshMenu(BaseHomeTestCase):
                               ("final", "\n"), ("final", "\x04"), ("final", "y\n"),
                               ("final", "YES\n"), ("final", " yes\n"), ("final", "yes \n")):
             with self.subTest(phase=phase, answer=repr(answer)):
-                env = self._review_env([self.reply(phase, 10 if phase == "choose" else 0,
+                env = self._review_env([self.reply(phase, 11 if phase == "choose" else 0,
                                                    0 if phase == "choose" else 1)])
                 status, out = self._scripted_tty(env, [
                     (self.EMPTY_PROMPT, "p\n"), (self.TABLE if phase == "choose" else self.FINAL, answer),
@@ -3573,11 +3573,11 @@ class TestDraftRefreshMenu(BaseHomeTestCase):
 
     def test_valid_draft_protocol_phases_including_zero_change_sync_final(self):
         for step in (self.reply(), self.reply("choose", 0, 0),
-                     self.reply("choose", 1, 9), self.reply("choose", 0, 10),
+                     self.reply("choose", 1, 10), self.reply("choose", 0, 11),
                      self.reply("verify", 0, 1, checks=("new-fixture",)),
-                     self.reply("verify", 0, 10, checks=("new-fixture",)),
+                     self.reply("verify", 0, 11, checks=("new-fixture",)),
                      self.reply("final", 0, 1), self.reply("final", 0, 0),
-                     self.reply("final", 0, 10),
+                     self.reply("final", 0, 11),
                      self.reply("none", 0, 0, None, rc=3)):
             with self.subTest(lines=step["lines"]):
                 self.assertIn("PROTOCOL=true", self.protocol(step["lines"]))
@@ -3585,7 +3585,7 @@ class TestDraftRefreshMenu(BaseHomeTestCase):
     def test_malformed_draft_protocol_is_rejected(self):
         base = self.reply()["lines"]
         cases = [
-            ["DRAFT\tchoose\t10\t0", "DRAFT\tchoose\t10\t0", "PROPOSAL\t" + self.PROPOSAL_ID],
+            ["DRAFT\tchoose\t11\t0", "DRAFT\tchoose\t11\t0", "PROPOSAL\t" + self.PROPOSAL_ID],
             ["DRAFT\tunknown\t0\t0", "PROPOSAL\t" + self.PROPOSAL_ID],
             ["DRAFT\tchoose\t0", "PROPOSAL\t" + self.PROPOSAL_ID],
             ["DRAFT\tchoose\t-1\t0", "PROPOSAL\t" + self.PROPOSAL_ID],
@@ -3614,10 +3614,10 @@ class TestDraftRefreshMenu(BaseHomeTestCase):
 
     def test_impossible_open_accepted_counts_fail_closed(self):
         cases = [
-            self.reply("choose", 11, 0), self.reply("choose", 1, 10),
-            self.reply("choose", 0, 11), self.reply("none", 0, 1, None),
+            self.reply("choose", 12, 0), self.reply("choose", 1, 11),
+            self.reply("choose", 0, 12), self.reply("none", 0, 1, None),
             self.reply("verify", 0, 0, checks=("new-fixture",)),
-            self.reply("final", 0, 11),
+            self.reply("final", 0, 12),
         ]
         for step in cases:
             with self.subTest(lines=step["lines"]):

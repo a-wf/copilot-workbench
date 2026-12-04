@@ -24,9 +24,9 @@ What it does
   UNKNOWN (never guessed); stale (> source TTL) or failed evidence is shown
   but never authorizes anything. Remote text is sanitized and is never
   written into generated instructions.
-- Evaluates the ten effective routes (seven custom agents, the small/casual
-  coder route, the stronger reviewer override and the built-in `task`
-  route). Per model and field, fresh live official evidence is used; when
+- Evaluates the eleven effective routes (eight custom agents, the
+  small/casual coder route, the stronger reviewer override and the built-in
+  `task` route). Per model and field, fresh live official evidence is used; when
   it is unavailable the dated curated catalog (config/model-role-catalog.json,
   optionally extended by a dated local overlay) is the documented fallback.
   Live evidence that contradicts your LOCAL overlay fails closed; live
@@ -313,6 +313,7 @@ ROUTES = (
     {"key": "planner", "agent": "planner", "label": "planner", "kind": "agent"},
     {"key": "coder", "agent": "coder", "label": "coder", "kind": "agent"},
     {"key": "coder.small_casual", "agent": "coder", "label": "coder (small/casual)", "kind": "context"},
+    {"key": "intermediate-coder", "agent": "intermediate-coder", "label": "intermediate-coder", "kind": "agent"},
     {"key": "senior-coder", "agent": "senior-coder", "label": "senior-coder", "kind": "agent"},
     {"key": "reviewer", "agent": "reviewer", "label": "reviewer (default)", "kind": "agent"},
     {"key": "reviewer.stronger", "agent": "reviewer", "label": "reviewer (stronger override)", "kind": "context"},

@@ -223,6 +223,7 @@ CUSTOM_AGENT_EFFORT_MAP = {
     "reviewer": "high",
     "test-reviewer": "high",
     "senior-coder": "high",
+    "intermediate-coder": "high",
     "coder": "medium",
     "fixer": "high",
     "tester": "xhigh",
@@ -4506,7 +4507,7 @@ def render_markdown(task):
                   "`configured:*` is the session-level reasoning-effort setting in effect "
                   "at call time (real telemetry, but not call-specific). `inferred:*` is a "
                   "guess based on our custom-agent role mapping "
-                  "(planner=medium, reviewer/test-reviewer/senior-coder=high, "
+                  "(planner=medium, reviewer/test-reviewer/senior-coder/intermediate-coder=high, "
                   "coder=medium, tester=xhigh, discovery=low; legacy fixer=high, kept only "
                   "for historical sessions recorded before the fixer role was retired "
                   "and folded into coder/senior-coder), "

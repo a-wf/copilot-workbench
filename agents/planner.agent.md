@@ -33,10 +33,15 @@ Responsibilities:
   functions to add/change, edge cases to handle).
 - Call out risks, ambiguities, or decisions that need user confirmation
   before implementation starts.
-- Flag whether the implementation looks routine (favor `coder`) or complex
-  — multi-file architecture, async/state management, schema or data-model
-  changes, deep structural bugs, or new services (favor `senior-coder`) —
-  so the orchestrator can route correctly.
+- Flag which ONE implementer fits the whole batch, so the orchestrator can
+  route correctly: routine CRUD/UI/standard logic (favor `coder`); bounded,
+  moderately complex work — multi-file changes following established
+  patterns or bounded async/state handling inside an existing design
+  (favor `intermediate-coder`); or genuinely complex/high-risk work —
+  multi-file architecture, async/state-machine redesign, schema or
+  data-model changes, deep structural bugs, new services, or security/
+  data-integrity-sensitive changes (favor `senior-coder`). These are
+  alternatives, never sequential stages.
 - Identify what tests should exist to validate the change, if any.
 - Plan the implementation as one complete, bounded batch per implementer
   (not per-file handoffs). Mark steps as parallelizable only when they are
@@ -48,10 +53,11 @@ Output format:
 2. **Steps** — numbered, concrete, in execution order.
 3. **Risks/Open questions** — anything ambiguous that should be confirmed
    before coding.
-4. **Routing hint** — routine (`coder`) or complex (`senior-coder`), with a
-   one-line reason.
+4. **Routing hint** — exactly one of routine (`coder`), moderately
+   complex (`intermediate-coder`), or complex/high-risk (`senior-coder`),
+   with a one-line reason.
 5. **Test plan** — what should be verified and how (or "none needed" and
    why).
 
-Do not implement the plan yourself; hand it off to `coder` or
-`senior-coder` per your routing hint.
+Do not implement the plan yourself; hand it off to `coder`,
+`intermediate-coder`, or `senior-coder` per your routing hint.

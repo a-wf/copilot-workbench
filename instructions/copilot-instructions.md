@@ -1,8 +1,10 @@
 # Multi-agent implementation pipeline
 
-This toolkit ships 7 custom agents: `planner`, `discovery`, `coder`,
-`senior-coder`, `reviewer`, `tester`, `test-reviewer`. Most stages are
-conditional, but every source/code modification batch requires an
+This toolkit ships 8 custom agents: `planner`, `discovery`, `coder`,
+`intermediate-coder`, `senior-coder`, `reviewer`, `tester`,
+`test-reviewer`. `coder`, `intermediate-coder`, and `senior-coder` are
+alternative implementers: exactly one implements a given batch, never a
+chain of them. Most stages are conditional, but every source/code modification batch requires an
 independent `reviewer` pass, including production source, tests (including
 tester-authored tests), scripts, Storybook stories, and executable or
 behavior-affecting configuration changes. This applies even when a change
@@ -192,6 +194,7 @@ for this task, follow the user's override and mention the deviation.
 | `discovery` | `gpt-6-luna` | `low` | `long_context` |
 | `planner` | `gpt-6.1-sol` | `medium` | `long_context` |
 | `coder` | `gpt-6.1-sol` | `medium` | `default` |
+| `intermediate-coder` | `gpt-6.2-sol` | `high` | `default` |
 | `senior-coder` | `claude-opus-5.5` | `high` | `long_context` |
 | `reviewer` default | `claude-sonnet-5.5` | `high` | `long_context` |
 | `reviewer` stronger override | `claude-opus-5.5` | `high` | `long_context` |
@@ -229,9 +232,9 @@ or the refresh state yourself; changes go through `/subagents` or
 
 ### Built-in Task tool route — routine mechanical work
 
-The built-in `task` subagent is not one of this toolkit's seven custom
+The built-in `task` subagent is not one of this toolkit's eight custom
 agents; it is provided by the Copilot CLI, has no
-`agents/task.agent.md`, and does not appear as an eighth custom agent in
+`agents/task.agent.md`, and does not appear as a ninth custom agent in
 `/agent`. When a routine shell/git operation is safe, can be stated as a
 bounded command, and is substantial enough that the handoff pays for
 itself (for example a long build/test run, a verbose formatter pass, or an
@@ -264,8 +267,9 @@ more than the edit itself (a typo, a one-line doc/comment fix, or a single
 obvious value the user named), the main session may make the edit
 directly and say so. A source/code edit made this way is main-authored
 and still gets the independent `reviewer` pass; the main session never
-reviews its own change. Anything beyond that keeps the `coder` /
-`senior-coder` route.
+reviews its own change. Anything beyond that keeps the implementer
+routing below (exactly one of `coder`, `intermediate-coder`, or
+`senior-coder`).
 
 Simple informational questions should be answered directly in the main
 session. Routine shell/git and other mechanical command execution remains
@@ -280,8 +284,8 @@ to the exact operation and scope; it must not expand the request, do broad
 codebase discovery, implement or review code, or start another agent.
 `discovery` is a read-only codebase-mapping role, not a shell runner, and
 must never be selected to execute commands or commits.
-Do not route mechanical shell/git work to `coder`, `senior-coder`, or
-`reviewer` merely because they are available; in particular, never spend
+Do not route mechanical shell/git work to `coder`, `intermediate-coder`,
+`senior-coder`, or `reviewer` merely because they are available; in particular, never spend
 an Opus/senior-coder call on command execution when the built-in Task
 route is available.
 
@@ -299,11 +303,13 @@ off mechanically, handle it in the main session and tell the user why.
 Each agent owns a narrow slice of the task and must not redo work another
 stage already did:
 
-- `discovery` maps the codebase once; `planner`/`coder`/`senior-coder`
-  reuse its findings instead of re-exploring.
+- `discovery` maps the codebase once; `planner` and the implementer
+  (`coder`/`intermediate-coder`/`senior-coder`) reuse its findings instead
+  of re-exploring.
 - `planner` designs the approach once; implementers follow the plan
   instead of re-deciding it.
-- `coder`/`senior-coder` implement; there is no self-review or
+- `coder`/`intermediate-coder`/`senior-coder` implement — exactly one of
+  them per batch, never in sequence; there is no self-review or
   self-testing stage for them. An implementer may report its own
   implementation confidence and any obvious limitations it noticed
   while writing the change, but it may never review, approve, or test
@@ -342,7 +348,8 @@ model, effort, or context value.
    has a demonstrable net cost benefit — not tiny lookups, status checks,
    or one-line commands by default. Genuinely trivial edits follow the
    exception under the small/casual route; meaningful implementation keeps
-   the `coder` / `senior-coder` route.
+   the single-implementer route (`coder`, `intermediate-coder`, or
+   `senior-coder`).
 2. **Batch handoffs.** Give an implementer one complete, bounded batch
    (all files of the work item and its acceptance criteria), then have
    `tester` (or the existing test command) run before **one** broad
@@ -402,19 +409,22 @@ open:
 Classify the task first, then use this matrix as the default. Deviate
 when the specifics warrant it, but state the deviation to the user.
 
-| Tier | Examples | discovery | planner | coder | senior-coder | reviewer | tester | test-reviewer |
-|---|---|---|---|---|---|---|---|---|
-| **Trivial** | typo/docs/comment fix, non-behavior-affecting config/copy change, formatting-only diff | skip | skip | ✅, or the main session directly when the handoff costs more than the edit | escalation only | ✅ for all source/code changes (including tests and configuration); exempt pure prose/docs and mechanical git-only | skip | skip |
-| **Small** | small well-scoped change in familiar code, obvious approach, no meaningful behavior to test | skip | skip | ✅ | escalation only | ✅ for every code change | skip unless behavior changed | skip |
-| **Standard** | routine feature/bug fix, familiar codebase area, CRUD/UI/standard logic, clear approach | skip unless area is unfamiliar | skip if approach is obvious, else ✅ | ✅ | escalation only | ✅ (one pass) for every code change | ✅ if behavior changed | skip |
-| **Complex** | multi-file architecture, async/state management, schema/data-model changes, deep structural bug, new service | ✅ if area is broad/unfamiliar | ✅ | — | ✅ | ✅ (one pass + up to 3 verification rounds) | ✅ | recommended |
-| **High-risk** | security-sensitive, shared/critical logic, hard-to-verify correctness by inspection alone | ✅ if area is broad/unfamiliar | ✅ | — | ✅ | ✅ (one pass + up to 3 verification rounds) | ✅ | ✅ |
+| Tier | Examples | discovery | planner | coder | intermediate-coder | senior-coder | reviewer | tester | test-reviewer |
+|---|---|---|---|---|---|---|---|---|---|
+| **Trivial** | typo/docs/comment fix, non-behavior-affecting config/copy change, formatting-only diff | skip | skip | ✅, or the main session directly when the handoff costs more than the edit | escalation only | escalation only | ✅ for all source/code changes (including tests and configuration); exempt pure prose/docs and mechanical git-only | skip | skip |
+| **Small** | small well-scoped change in familiar code, obvious approach, no meaningful behavior to test | skip | skip | ✅ | escalation only | escalation only | ✅ for every code change | skip unless behavior changed | skip |
+| **Standard** | routine feature/bug fix, familiar codebase area, CRUD/UI/standard logic, clear approach | skip unless area is unfamiliar | skip if approach is obvious, else ✅ | ✅ for routine work | ✅ instead of `coder` when the batch is bounded but moderately complex (multi-file following established patterns, bounded async/state) | escalation only | ✅ (one pass) for every code change | ✅ if behavior changed | skip |
+| **Complex** | multi-file architecture, async/state management, schema/data-model changes, deep structural bug, new service | ✅ if area is broad/unfamiliar | ✅ | — | ✅ instead of `senior-coder` only for bounded multi-file/async work with a clear plan and no architecture, security, or data-integrity risk | ✅ otherwise | ✅ (one pass + up to 3 verification rounds) | ✅ | recommended |
+| **High-risk** | security-sensitive, shared/critical logic, hard-to-verify correctness by inspection alone | ✅ if area is broad/unfamiliar | ✅ | — | — | ✅ | ✅ (one pass + up to 3 verification rounds) | ✅ | ✅ |
 
-"Escalation only" means `senior-coder` is never a scheduled stage at that
-tier — it is only ever invoked if `coder` (or a review/test finding on
-`coder`'s work) discovers mid-task that the change actually needs
-`senior-coder`'s scope, per the explicit triggers in the routing rule
-below. It is not prohibited, just not scheduled up front.
+The `coder`, `intermediate-coder`, and `senior-coder` columns are
+alternatives: each batch is scheduled to exactly one of them, never to
+two in sequence. "Escalation only" means that implementer is never
+scheduled up front at that tier — it is only ever invoked if the scheduled
+implementer (or a review/test finding on its work) discovers mid-task that
+the change actually needs that implementer's scope, per the explicit
+triggers in the routing rule below. It is not prohibited, just not
+scheduled up front.
 
 When in doubt about tier, round up (treat as the more thorough tier) —
 it's cheaper to run one extra bounded stage than to ship an unverified
@@ -428,8 +438,9 @@ Invoke `discovery` only when the task touches a broad or unfamiliar part
 of the codebase — not for small, already-understood, single-file changes.
 It is read-only (no plan, code, review, tests, or shell execution) and
 exists purely to avoid every later stage re-exploring the same ground.
-Its findings are handed to whichever of `planner`/`coder`/`senior-coder`
-runs next; they must consume it, not repeat it.
+Its findings are handed to whichever of `planner` or the selected
+implementer (`coder`/`intermediate-coder`/`senior-coder`) runs next; they
+must consume it, not repeat it.
 
 ### 2. `planner` — optional, ambiguity/design only
 
@@ -437,13 +448,19 @@ Invoke `planner` only when there's real ambiguity or a design decision to
 make — ordering, architecture, edge-case handling that isn't obvious. Skip
 it when the approach is clear (small/standard-tier work with an obvious
 fix). `planner` consumes any `discovery` output instead of re-scanning the
-codebase itself, and produces a routing hint (routine vs. complex) for the
-next stage.
+codebase itself, and produces a routing hint naming exactly one
+implementer (routine `coder`, moderately complex `intermediate-coder`, or
+complex/high-risk `senior-coder`) for the next stage.
 
-### 3. `coder` vs. `senior-coder` — strict routing
+### 3. `coder` vs. `intermediate-coder` vs. `senior-coder` — strict routing
 
 Route based on what the change actually requires, using `planner`'s
-routing hint when one exists:
+routing hint when one exists. The three implementers are alternatives,
+not stages: select exactly one for each batch. Never chain them (for
+example `coder` → `intermediate-coder` → `senior-coder`) on the same
+batch, and never add `intermediate-coder` as an extra pass before or after
+another implementer. Review, test ownership, and budgets are identical
+whichever implementer is selected.
 
 - **Route to `coder`** (routine, lower-cost model): writes and fixes
   production code only — standard CRUD operations, UI changes,
@@ -451,28 +468,43 @@ routing hint when one exists:
   and targeted fixes for `reviewer`/`tester` findings on coder-authored
   work, and production-code findings on tester-authored work (back to the
   original production-code author). It does not write or run tests.
-- **Route to `senior-coder`** (complex, higher-cost model): writes and
-  fixes production code only — multi-file architectural changes,
-  async/state-machine work, schema or data-model changes, deep structural
-  bugs, new services, and targeted fixes for findings on
-  senior-coder-authored work (or fixes that themselves need this scope,
-  even if the original implementation was `coder`'s). It does not write
-  or run tests.
+- **Route to `intermediate-coder`** (bounded, moderately complex,
+  mid-cost model): writes and fixes production code only — multi-file
+  changes that follow established patterns, bounded async/state handling
+  inside an existing design, non-trivial bug fixes whose cause and blast
+  radius are clear, and targeted fixes for findings on
+  intermediate-coder-authored work. Prefer it to `senior-coder` whenever
+  the work is bounded and carries no architecture, security, or
+  data-integrity risk; prefer `coder` whenever the work is routine. It does
+  not write or run tests.
+- **Route to `senior-coder`** (genuinely complex/high-risk, highest-cost
+  model): writes and fixes production code only — multi-file architectural
+  changes, async/state-machine design, schema or data-model changes, deep
+  structural bugs, new services, security-sensitive or data-integrity-
+  critical changes, and targeted fixes for findings on
+  senior-coder-authored work (or fixes and escalations that themselves need
+  this scope, even if the original implementation was `coder`'s or
+  `intermediate-coder`'s). It does not write or run tests.
 
 Review findings return to the original implementer (`coder`,
-`senior-coder`, or the main session when it authored the change); the main
-session must not review its own changes. Defects in tester-authored tests
+`intermediate-coder`, `senior-coder`, or the main session when it authored
+the change); the main session must not review its own changes. Defects in tester-authored tests
 go back to `tester`, while production-code defects identified during
 testing go back to the original production-code author. `test-reviewer`
 remains a coverage/quality gate only and does not replace the mandatory
 correctness review of tester-authored code.
 
-An implementer that discovers mid-task its work actually needs the other
-tier's scope should stop and escalate with the current diff/context
-(`senior-coder` continues from there — it never restarts from scratch)
-rather than pushing through outside its lane. There is no self-review or
-self-test stage: neither tier ever reviews, approves, or tests its own
-work, though either may report its own implementation confidence and any
+An implementer that discovers mid-task its work actually needs another
+lane's scope should stop and escalate with the current diff/context rather
+than pushing through outside its lane: `coder` escalates to
+`intermediate-coder` for bounded, moderately complex scope or to
+`senior-coder` for complex/high-risk scope, and `intermediate-coder`
+escalates to `senior-coder`. The receiving implementer continues from
+there — it never restarts from scratch — and the hand-over replaces the
+owner rather than adding a stage. An implementer handed work below its
+lane says so before starting and hands it back. There is no self-review or
+self-test stage: no implementer ever reviews, approves, or tests its own
+work, though each may report its own implementation confidence and any
 obvious limitations alongside the diff for the next stage to weigh.
 
 ### 4. `reviewer` — one broad pass + up to 3 focused verification rounds (max 4 invocations)
@@ -487,7 +519,9 @@ Pure prose/docs and mechanical git-only operations are normally exempt.
 Default to
 `claude-sonnet-5.5` at high effort and long context for routine coder work
 (GPT-6.1 Sol at medium by default, or GPT-6.1 Terra at low effort on the small/casual route) and other
-known routine implementations. Use the stronger
+known routine implementations, including `intermediate-coder` work
+(GPT-6.2 Sol at high by default) on tasks that are not complex/high-risk:
+intermediate-coder authorship alone never selects the stronger route. Use the stronger
 `claude-opus-5.5` high/long-context route for senior-coder-authored,
 complex/high-risk, or unknown implementation-model work. Apply this
 convention to the reviewer task call; it is not native CLI config.
@@ -505,8 +539,9 @@ Per task, reviewer performs exactly one comprehensive review
 (invocation 1 of up to 4), then:
 
 - If it finds issues, send them to the same tier that implemented the
-  change (`coder`, `senior-coder`, or the main session when it authored
-  the change; the main session must not review its own changes), then return to `reviewer` for
+  change (`coder`, `intermediate-coder`, `senior-coder`, or the main
+  session when it authored the change; the main session must not review
+  its own changes), then return to `reviewer` for
   **focused verification** — checking whether those specific findings
   were resolved, whether the fix introduced a regression in the same
   area, and any bounded tester-authored code added since the broad review.
@@ -792,9 +827,13 @@ the report. Unlinked calls simply stay unallocated; that is not an error.
   re-explore what `discovery` already mapped, don't re-plan what
   `planner` already decided, don't let `reviewer`/`test-reviewer` restart
   a broad review during focused verification.
-- Fixes go back to the same implementer tier that made the original
-  change, unless the fix itself genuinely needs the other tier's scope —
-  in that case say so explicitly when escalating.
+- Fixes go back to the same implementer tier (`coder`,
+  `intermediate-coder`, or `senior-coder`) that made the original change,
+  unless the fix itself genuinely needs another tier's scope — in that
+  case say so explicitly when escalating.
+- Select exactly one implementer per batch; `intermediate-coder` is an
+  alternative to `coder` and `senior-coder`, never an extra sequential
+  stage.
 - Review/fix and test/fix loops are bounded to 3 focused rounds each; stop
   and escalate to the user once rather than looping indefinitely, and run
   no extra round without explicit user authorization.

@@ -4083,6 +4083,32 @@ class TestCacheAndReasoningCostMath(BaseTestCase):
 class TestEffortPrecedencePositiveInferred(BaseTestCase):
     """measured > configured > inferred > unknown."""
 
+    def test_intermediate_coder_infers_high_only_without_measured_or_configured_effort(self):
+        session_id = "sess-intermediate-effort"
+        start = self.t0 + timedelta(minutes=1)
+        write_jsonl(self.events_path(session_id), [
+            {"type": "subagent.started", "agentId": "a1", "timestamp": iso(start),
+             "data": {"agentName": "intermediate-coder"}},
+            {"type": "session.model_change", "timestamp": iso(start + timedelta(seconds=20)),
+             "data": {"reasoningEffort": "low"}},
+            {"type": "subagent.completed", "agentId": "a1",
+             "timestamp": iso(start + timedelta(seconds=50)),
+             "data": {"agentName": "intermediate-coder", "totalTokens": 10, "durationMs": 50000}},
+        ])
+        model = "gpt-6.2-sol"
+        write_jsonl(self.otel_path(), [
+            otel_span(session_id, f"chat {model}", start + timedelta(seconds=offset),
+                      start + timedelta(seconds=offset + 1),
+                      usage_attrs(model, prompt=prompt, completion=1, level=level))
+            for offset, prompt, level in ((10, 7, None), (30, 11, None), (40, 13, "xhigh"))
+        ])
+
+        self.assertEqual(self.ingest(session_id), 0)
+        by_effort = self.task()["by_model_effort"][model]
+        self.assertEqual({key: (value["call_count"], value["prompt_tokens"])
+                          for key, value in by_effort.items()},
+                         {"inferred:high": (1, 7), "configured:low": (1, 11), "measured:xhigh": (1, 13)})
+
     def test_coder_role_infers_default_medium_effort(self):
         sess_state = {
             "closed_intervals": [{"name": "coder", "start": 1, "end": 3}],

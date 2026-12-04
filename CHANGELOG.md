@@ -6,6 +6,34 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+### Added — `intermediate-coder` alternative implementer
+
+- New custom agent `agents/intermediate-coder.agent.md` (`gpt-6.2-sol`,
+  `high` effort, `default` context) for bounded, moderately complex work:
+  multi-file changes following established patterns and bounded
+  async/state handling. `coder` stays the routine default and
+  `senior-coder` is reserved for genuinely complex/high-risk architecture,
+  security and data-integrity work and escalations. The three are
+  alternatives — exactly one implements a batch and owns its fixes; none
+  is an extra sequential stage. Review (mandatory, independent), test
+  ownership and the existing fix/review budgets are unchanged.
+  Intermediate-coder authorship alone does not select the stronger Opus
+  reviewer; the existing complex/high-risk rule still does.
+- Menu `p` / `copilot-model-refresh.py` now evaluates eleven routes
+  (eight custom agents); `intermediate-coder` works through the existing
+  status `--instructions`, generated-instruction, native `/subagents`,
+  override, pin, apply and reset machinery, and counts FrontierCode 2.0 /
+  SWE Atlas v1.1 results like the other implementation routes. Its
+  shipped `gpt-6.2-sol` baseline is not in the curated role catalog, so
+  unless current official docs assess it, the route is kept and no
+  replacement is proposed for it. Inserting the route renumbers the draft
+  table rows from `senior-coder` onward, and an unfinished proposal or
+  draft from before the upgrade is refused as stale (run `p` again).
+- `copilot-task-report.py` infers `high` effort intent for
+  `intermediate-coder` subagent windows.
+- Run `scripts/update.sh` (or `scripts/install.sh`) after pulling so the
+  new agent is installed.
+
 ## [3.0.0] - 2026-12-02
 
 ### Changed — benchmark scores in menu `p` explanations

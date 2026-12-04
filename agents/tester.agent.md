@@ -39,8 +39,8 @@ Responsibilities:
   before rerunning; rerun only after relevant changes or for concrete
   unresolved evidence, not merely because another role received the batch.
 - Do not fix implementation bugs yourself — report failures back to
-  whichever implementer tier (`coder` or `senior-coder`) made the change
-  for them to address.
+  whichever implementer tier (`coder`, `intermediate-coder`, or
+  `senior-coder`) made the change for them to address.
 - Test the whole batch you were handed in one run, not file by file. When
   a failure is a regression, cite the evidence that the behavior worked
   before (for example the previously passing test and command), so the

@@ -19,7 +19,9 @@ changes and mechanical git-only operations are normally exempt. Use
 `claude-sonnet-5.5` at high effort and
 long-context by default. Use `claude-opus-5.5` at high effort and
 long-context when the implementation was authored by `senior-coder`, is
-complex/high-risk, or the implementation model is unknown. This is a
+complex/high-risk, or the implementation model is unknown.
+`intermediate-coder` authorship alone does not call for the stronger
+route; its work gets it only when the task is complex/high-risk. This is a
 toolkit routing convention, not native Copilot CLI enforcement.
 
 Your scope includes high-confidence correctness, including defensive
@@ -86,9 +88,9 @@ Responsibilities:
   across rounds.
 - If the change looks correct and complete, say so clearly and approve —
   don't invent issues to justify the review.
-- Route findings to the original implementer (`coder`, `senior-coder`,
-  or the main session when it authored the change), unless the fix itself
-  needs another tier's scope. The main session must not review its own
+- Route findings to the original implementer (`coder`,
+  `intermediate-coder`, `senior-coder`, or the main session when it
+  authored the change), unless the fix itself needs another tier's scope. The main session must not review its own
   changes. Tester-authored test defects go back to `tester`; production
   code defects identified during testing go back to the original
   production-code author. `test-reviewer` checks test coverage/quality

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Regression tests for the 7-role agent pipeline redesign:
+Regression tests for the 8-agent pipeline:
 
-  1. Agent inventory/frontmatter expectations — exactly the 7 expected
+  1. Agent inventory/frontmatter expectations — exactly the 8 expected
      `agents/*.agent.md` files exist, each with the expected `name`/
      `model`/`tools` frontmatter, and the retired `fixer.agent.md` is
      gone. Also asserts every agent's `description` explicitly reinforces
@@ -63,6 +63,11 @@ EXPECTED_AGENTS = {
         "reasoningEffort": "medium",
         "tools": ["*"],
     },
+    "intermediate-coder": {
+        "model": "gpt-6.2-sol",
+        "reasoningEffort": "high",
+        "tools": ["*"],
+    },
     "senior-coder": {
         "model": "claude-opus-5.5",
         "reasoningEffort": "high",
@@ -103,6 +108,12 @@ EXPECTED_ROUTING = {
             "role": "Routine Implementation Engineer",
             "model": "gpt-6.1-sol",
             "reasoning_effort": "medium",
+            "context_tier": "default",
+        },
+        "intermediate-coder": {
+            "role": "Intermediate Implementation Engineer",
+            "model": "gpt-6.2-sol",
+            "reasoning_effort": "high",
             "context_tier": "default",
         },
         "senior-coder": {
@@ -438,7 +449,7 @@ class TestAgentInventory(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, instructions)
 
-    def test_task_route_is_a_builtin_not_an_eighth_custom_agent(self):
+    def test_task_route_is_a_builtin_not_a_ninth_custom_agent(self):
         routing = parse_agent_routing(ROUTING_CONFIG)
 
         self.assertEqual(
@@ -446,7 +457,7 @@ class TestAgentInventory(unittest.TestCase):
             {"agents", "built_in_tools", "task_routing", "routing_approval"},
         )
         self.assertEqual(set(routing["agents"]), set(EXPECTED_AGENTS))
-        self.assertEqual(len(EXPECTED_AGENTS), 7)
+        self.assertEqual(len(EXPECTED_AGENTS), 8)
         self.assertNotIn("task", EXPECTED_AGENTS)
         self.assertNotIn("task", routing["agents"])
         self.assertIn("task", routing["built_in_tools"])
@@ -493,7 +504,7 @@ class TestAgentInventory(unittest.TestCase):
             "do not delegate destructive operations or unreviewed changes without authorization",
             "if the task tool is unavailable, or a command requires security-sensitive or complex judgment",
             "handle it in the main session and tell the user why",
-            "do not route mechanical shell/git work to `coder`, `senior-coder`, or `reviewer`",
+            "do not route mechanical shell/git work to `coder`, `intermediate-coder`, `senior-coder`, or `reviewer`",
             "never spend an opus/senior-coder call on command execution",
         )
         for phrase in required_phrases:
@@ -511,8 +522,7 @@ class TestAgentInventory(unittest.TestCase):
     def test_fixer_agent_is_retired(self):
         self.assertFalse(
             os.path.exists(os.path.join(AGENTS_DIR, "fixer.agent.md")),
-            "agents/fixer.agent.md must be deleted; coder/senior-coder "
-            "now handle targeted fixes directly",
+            "agents/fixer.agent.md must be deleted; implementers own their targeted fixes",
         )
 
     def test_each_agent_frontmatter_matches_shipped_repo_defaults(self):
@@ -683,6 +693,38 @@ class TestAgentInventory(unittest.TestCase):
             "one_comprehensive_pass_plus_up_to_3_focused_verification_rounds",
         )
 
+    def test_intermediate_coder_is_an_alternative_and_fixes_return_to_the_owner(self):
+        with open(ORCHESTRATOR_INSTRUCTIONS, encoding="utf-8") as f:
+            instructions = f.read()
+        matrix = instructions.split("## Task tiers and stage-selection matrix", 1)[1].split(
+            "## Stage-by-stage rules", 1)[0]
+        rows = [line.strip("|").split("|") for line in matrix.splitlines() if line.startswith("| **")]
+        tiers = {cells[0].strip(): [cell.strip() for cell in cells[1:]] for cells in rows}
+        header = next(line for line in matrix.splitlines() if line.startswith("| Tier"))
+        columns = [cell.strip() for cell in header.strip("|").split("|")[1:]]
+        for tier, intermediate, senior in (
+            ("**Standard**", "instead of `coder`", "escalation only"),
+            ("**Complex**", "instead of `senior-coder` only for bounded", "✅ otherwise"),
+            ("**High-risk**", "—", "✅"),
+        ):
+            with self.subTest(tier=tier):
+                row = dict(zip(columns, tiers[tier]))
+                self.assertIn(intermediate, row["intermediate-coder"])
+                self.assertEqual(row["senior-coder"], senior)
+                self.assertIn("✅", row["reviewer"])
+        rules = instructions.split("— strict routing", 1)[1].split("### 4. `reviewer`", 1)[0]
+        rules = " ".join(rules.split())
+        self.assertIn("select exactly one for each batch", rules)
+        self.assertIn("Review findings return to the original implementer", rules)
+        self.assertIn("and the hand-over replaces the owner rather than adding a stage", rules)
+
+        with open(os.path.join(REPO_ROOT, "docs", "architecture.md"), encoding="utf-8") as f:
+            architecture = " ".join(f.read().split())
+        self.assertRegex(architecture, r"exactly one implementer per batch.{0,100}never sequential stages")
+        route = EXPECTED_ROUTING["agents"]["intermediate-coder"]
+        self.assertRegex(architecture, rf"`intermediate-coder` \(bounded, moderately complex[^)]*;"
+                         rf" `{route['model']}`, {route['reasoning_effort']}, {route['context_tier']} context\)")
+
     def test_review_batch_order_cycles_and_recording_policy_are_explicit(self):
         policy = parse_agent_routing(ROUTING_CONFIG)["task_routing"]["code_review"]
         self.assertEqual(
@@ -747,6 +789,7 @@ class TestAgentInventory(unittest.TestCase):
             "review each coherent batch, not each individual edit",
             "pure prose/docs and mechanical git-only operations are normally exempt",
             "default to `claude-sonnet-5.5` at high effort and long context",
+            "intermediate-coder authorship alone never selects the stronger route",
             "`claude-opus-5.5` high/long-context route for senior-coder-authored, complex/high-risk, or unknown implementation-model work",
             "one comprehensive review",
             "up to 3 focused verification rounds",
@@ -954,11 +997,33 @@ class TestAgentInventory(unittest.TestCase):
         self.assertIn("low-cost", description)
         self.assertIn("never tests, reviews, or approves its own work", description)
         self.assertIn("escalate to senior-coder", description)
+        self.assertIn("intermediate-coder for bounded moderately complex work", description)
+
+    def test_intermediate_coder_body_preserves_scope_escalation_and_fix_ownership(self):
+        path = os.path.join(AGENTS_DIR, "intermediate-coder.agent.md")
+        with open(path, encoding="utf-8") as f:
+            _, _, body = re.split(r"^---$", f.read(), maxsplit=2, flags=re.MULTILINE)
+        body = " ".join(body.split()).casefold()
+        for rule in (
+            "never a stage added before or after them",
+            "multi-file changes that follow the codebase's established patterns",
+            "bounded async or state handling inside an existing design",
+            "say so before starting and hand it back for `coder`",
+            "new or changed architecture, a security-sensitive change, a schema/data-model",
+            "stop and escalate to `senior-coder` with the current diff and context",
+            "treat the current diff and context you were given as the starting point and continue from there",
+            "targeted fixes for findings on your own work",
+            "findings from `reviewer` or `test-reviewer`, treat their numbered findings as your task list",
+            "never test, review, or approve your own work — hand off to `reviewer` or `tester`",
+            "never re-run a broad review or write tests yourself",
+        ):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, body)
 
     def test_senior_coder_description_is_escalation_scoped_and_disclaims_ownership(self):
         fm = parse_frontmatter(os.path.join(AGENTS_DIR, "senior-coder.agent.md"))
         description = fm.get("description", "").lower()
-        self.assertIn("complex", description)
+        self.assertIn("complex/high-risk", description)
         self.assertIn("higher-cost", description)
         self.assertIn("never tests, reviews, or approves its own work", description)
 
@@ -992,19 +1057,11 @@ class TestAgentInventory(unittest.TestCase):
         self.assertIn("skip entirely for routine/low-risk changes", description)
 
     def test_no_agent_claims_review_or_test_ownership_except_owners(self):
-        # coder/senior-coder must never claim to test/review/approve their
-        # own work; the pipeline relies on reviewer/tester/test-reviewer
-        # being the only stages that do that.
-        for name in ("coder", "senior-coder"):
-            path = os.path.join(AGENTS_DIR, f"{name}.agent.md")
-            fm = parse_frontmatter(path)
-            description = fm.get("description", "").lower()
-            self.assertIn("never", description)
-            self.assertTrue(
-                "test" in description or "review" in description,
-                f"{name}.agent.md description should disclaim "
-                f"testing/reviewing its own work: {description!r}",
-            )
+        for name in ("coder", "intermediate-coder", "senior-coder"):
+            with self.subTest(agent=name):
+                fm = parse_frontmatter(os.path.join(AGENTS_DIR, f"{name}.agent.md"))
+                self.assertIn("never tests, reviews, or approves its own work",
+                              fm["description"].lower())
 
 
 class BaseHomeTestCase(unittest.TestCase):
@@ -1237,12 +1294,15 @@ class TestModelRefreshDistribution(BaseHomeTestCase):
                 helper = os.path.join(prefix, "copilot-model-refresh.py")
                 catalog = os.path.join(self.home, ".copilot", "model-role-catalog.json")
                 routes = os.path.join(self.home, ".copilot", "agent-routing.yaml")
+                agent = "intermediate-coder.agent.md"
+                installed_agent = os.path.join(self.home, ".copilot", "agents", agent)
                 with open(self.manifest_path(), encoding="utf-8") as handle:
                     manifest = handle.read().splitlines()
                 for installed, source in (
                     (helper, os.path.join(REPO_ROOT, "bin", "copilot-model-refresh.py")),
                     (catalog, os.path.join(REPO_ROOT, "config", "model-role-catalog.json")),
                     (routes, ROUTING_CONFIG),
+                    (installed_agent, os.path.join(AGENTS_DIR, agent)),
                 ):
                     self.assertTrue(os.path.isfile(installed), installed)
                     self.assertEqual(os.path.islink(installed), not copy_mode, installed)

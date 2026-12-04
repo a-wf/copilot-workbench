@@ -178,10 +178,10 @@ FAMILIES = {
     "frontiercode-2.0": {
         "measures": "agentic code changes in real open-source repositories, graded on whether a maintainer would "
                     "merge them",
-        "roles": ("coder", "coder.small_casual", "senior-coder")},
+        "roles": ("coder", "coder.small_casual", "intermediate-coder", "senior-coder")},
     "swe-atlas-1.1": {
         "measures": "software engineering in real codebases (codebase Q&A, test writing and refactoring combined)",
-        "roles": ("coder", "coder.small_casual", "senior-coder")},
+        "roles": ("coder", "coder.small_casual", "intermediate-coder", "senior-coder")},
     "swe-atlas-1.1-test-writing": {
         "measures": "writing tests for existing code in real codebases (test writing, NOT test-coverage review)",
         "roles": ("tester",)},
