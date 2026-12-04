@@ -254,6 +254,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import math
 import os
 import re
 import secrets
@@ -3656,8 +3657,12 @@ def _counted_text(x, cur, cand, short_efforts=None):
         effort = current_effort if current_effort == candidate_effort else "%s → %s" % short_efforts
         direction = ("favours candidate" if x["direction"] > 0 else
                      "favours current" if x["direction"] < 0 else "equal")
-        return "%s (%s): %s %s vs %s %s — %s" % (
-            label, effort, cur, current_score, cand, candidate_score, direction)
+        dates = x.get("result_dates") or [None, None]
+        return "%s (%s): %s %s vs %s %s — %s; %s via %s, results %s / %s" % (
+            label, effort, cur, current_score, cand, candidate_score, direction,
+            _safe_text(x.get("publisher") or "unknown evaluator", 60),
+            _safe_text(x.get("provider") or "unknown source", 60),
+            _safe_text(dates[0] or "unknown", 20), _safe_text(dates[1] or "unknown", 20))
     if x.get("publisher") and x["publisher"] not in label:
         label += " [%s]" % _safe_text(x["publisher"], 60)
     dates = x.get("result_dates") or [None, None]
@@ -4103,7 +4108,9 @@ def _render_policy_details():
                      "date is never used as a result date). The same underlying run republished by several sources "
                      "counts once; different values for it count for nothing. The option is favoured only when at "
                      "least one counted run is higher for it and none is lower; mixed and adverse results are shown "
-                     "as tradeoffs." % module.RESULT_MAX_AGE_DAYS, indent="    ")
+                     "as tradeoffs. The Terminal-Bench 4.1 leaderboard is reference only for every route, "
+                     "including task; it does not count or refute counted results." % module.RESULT_MAX_AGE_DAYS,
+                 indent="    ")
     for fam, spec in sorted(module.FAMILIES.items()):
         out += _wrap("- ", "%s (%s): counts for %s" % (fam, spec["measures"], ", ".join(spec["roles"])),
                      indent="    ", hang=2)
@@ -4732,7 +4739,7 @@ def _draft_research_text(r, current, candidate, cur_name, cand_name, route):
 
 
 def _draft_benchmark_notes(ctx, row, alt):
-    """Counted results, or one paired bundled citation per uncounted model pair."""
+    """Counted results and clearly labelled context for each model pair."""
     current = row["current"]
     facts = ctx.get("facts") or {}
 
@@ -4750,6 +4757,9 @@ def _draft_benchmark_notes(ctx, row, alt):
                    for model, counted in row.get("blocked_counted", {}).items()]
     candidates += [(model, baseline_effort, {"research": research})
                    for model, research in row.get("blocked_research", {}).items()]
+    candidates += [(model, baseline_effort, benchmark_comparison(
+        ctx, current["model"], model, current["reasoning_effort"], baseline_effort, row["key"]))
+        for _cost, model, _reasons in row.get("blocked", [])]
     prefix = "kept · " if alt is None else ""
     cur_name = display_name(current["model"])
     seen = set()
@@ -4773,6 +4783,25 @@ def _draft_benchmark_notes(ctx, row, alt):
         shown.add(model)
         notes.append(prefix + "context only (not counted): " + _draft_research_text(
             result, current["model"], model, cur_name, display_name(model), row["key"]))
+    terminal_shown = set()
+    for model, effort, bench in candidates:
+        if (model, effort) in terminal_shown:
+            continue
+        for entry in bench.get("fresh") or []:
+            if entry.get("pair_id") != "benchleader-board:aa-terminal-bench-4.1":
+                continue
+            metric = next((x for x in entry["metrics"] if x["comparable"]), None)
+            if metric is None:
+                continue
+            terminal_shown.add((model, effort))
+            dates = metric.get("result_dates") or (None, None)
+            notes.append(prefix + "context only (not counted): %s (%s → %s): %s %s vs %s %s; "
+                         "Artificial Analysis via BenchLeader, result dates %s / %s; %s" % (
+                             metric["label"], current["reasoning_effort"], effort, cur_name,
+                             _score(metric["current"], metric["unit"]), display_name(model),
+                             _score(metric["candidate"], metric["unit"]), dates[0] or "unknown",
+                             dates[1] or "unknown", entry["page"]))
+            break
     return notes
 
 
@@ -4798,6 +4827,8 @@ def render_draft_notes(ctx, rows, draft, by_route):
             texts.append("no further recommendable candidate (every ranked option was already shown or is excluded) "
                          "— kept%s" % ("; o %d lists the other options with their tradeoffs" % i
                                        if row["alternatives"] else ""))
+        elif alt is None and d["decision"] == "kept" and row.get("reason"):
+            texts.append(row["reason"] + "; d shows eligibility and evidence limitations")
         texts += _draft_benchmark_notes(ctx, row, alt if d["decision"] != "kept" else None)
         if row.get("drift") and not any("alignment" in a["bases"] for a in row["alternatives"]):
             texts.append("effort/context %s · %s differ from the shipped baseline %s · %s and cannot be corrected "
@@ -4810,6 +4841,135 @@ def render_draft_notes(ctx, rows, draft, by_route):
                          hang=4)
     if out:
         out = [""] + _wrap("", "Why (short; d shows the full evidence):", indent="", body_style="bold") + out
+    return out
+
+
+def historical_agent_costs(module):
+    """Read task-report aggregates for display only; never rank or seal them."""
+    root = getattr(module, "TASKS_DIR", None)
+    if not root or not hasattr(module, "summarize_attribution"):
+        return None
+    try:
+        with os.scandir(root) as entries:
+            files = []
+            truncated = False
+            for index, entry in enumerate(entries):
+                if index == 1000:
+                    truncated = True
+                    break
+                if entry.name.endswith(".json"):
+                    files.append(entry.path)
+            files.sort()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"error": "task reports cannot be read"}
+    if not files and not truncated:
+        return None
+    total = {"files": 0, "skipped": 0, "truncated": truncated, "calls": 0, "attributed": 0, "agents": {}}
+    remaining = 256_000_000
+    for path in files:
+        try:
+            if os.path.islink(path):
+                raise ValueError("linked report")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, flags)
+            with os.fdopen(fd, "rb") as f:
+                info = os.fstat(f.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 32_000_000 or info.st_size > remaining:
+                    raise ValueError("not a bounded regular report")
+                raw = f.read(min(32_000_000, remaining) + 1)
+            if len(raw) > min(32_000_000, remaining):
+                raise ValueError("oversized report")
+            remaining -= len(raw)
+            task = parse_json_bytes(raw, "task report")
+            if not isinstance(task, dict):
+                raise ValueError("invalid task")
+            totals = task.get("totals")
+            if (not isinstance(totals, dict) or type(totals.get("call_count")) is not int
+                    or not 0 <= totals["call_count"] <= 2**63 - 1):
+                raise ValueError("invalid task totals")
+            attribution = task.get("attribution")
+            if attribution is None:
+                attribution = {}
+            if not isinstance(attribution, dict):
+                raise ValueError("invalid attribution")
+            if attribution.get("schema_version") == 1 and attribution.get("attributed"):
+                raise ValueError("v1 attribution cannot contain attributed calls")
+            if attribution:
+                buckets = [attribution.get("legacy")] + list((attribution.get("unknown") or {}).values())
+                for bucket in buckets:
+                    if (not isinstance(bucket, dict) or type(bucket.get("call_count", 0)) is not int
+                            or not 0 <= bucket.get("call_count", 0) <= 2**63 - 1):
+                        raise ValueError("invalid attribution counts")
+            for entry in (attribution.get("attributed") or {}).values():
+                usage, cost = entry.get("usage"), entry.get("official_cost")
+                if not isinstance(usage, dict) or not isinstance(cost, dict):
+                    raise ValueError("invalid attributed entry")
+                if any(type(value) is not int or not 0 <= value <= 2**63 - 1 for value in
+                       (usage.get("call_count"), cost.get("priced_calls"), cost.get("unpriced_calls"))):
+                    raise ValueError("invalid attributed counts")
+                usd = cost.get("usd")
+                if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd) or usd < 0:
+                    raise ValueError("invalid recorded cost")
+                if cost["priced_calls"] == 0 and usd != 0:
+                    raise ValueError("cost without priced calls")
+            summary = module.summarize_attribution(task)
+            if summary["status"] == "unreadable" or not summary["reconciled"]:
+                raise ValueError("unreconciled attribution")
+            for name, row in summary["agents"].items():
+                if (row["calls"] < 0 or row["priced_calls"] < 0 or row["unpriced_calls"] < 0
+                        or row["priced_calls"] + row["unpriced_calls"] != row["calls"]
+                        or not math.isfinite(row["usd"]) or row["usd"] < 0):
+                    raise ValueError("invalid agent cost")
+            if summary["total_calls"] < 0 or summary["attributed_calls"] < 0:
+                raise ValueError("invalid total")
+            additions = {}
+            for name, row in summary["agents"].items():
+                label = name if name in AGENT_NAMES or name == "task" else "other / main session"
+                addition = additions.setdefault(label, {"calls": 0, "priced": 0, "unpriced": 0, "usd": 0.0})
+                addition["calls"] += row["calls"]
+                addition["priced"] += row["priced_calls"]
+                addition["unpriced"] += row["unpriced_calls"]
+                addition["usd"] += row["usd"]
+                if not math.isfinite(addition["usd"] + total["agents"].get(label, {}).get("usd", 0.0)):
+                    raise ValueError("invalid aggregate cost")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError, RefreshError):
+            total["skipped"] += 1
+            continue
+        total["files"] += 1
+        total["calls"] += summary["total_calls"]
+        total["attributed"] += summary["attributed_calls"]
+        for label, row in additions.items():
+            target = total["agents"].setdefault(label, {"calls": 0, "priced": 0, "unpriced": 0, "usd": 0.0})
+            target["calls"] += row["calls"]
+            target["priced"] += row["priced"]
+            target["unpriced"] += row["unpriced"]
+            target["usd"] += row["usd"]
+    return total
+
+
+def render_historical_agent_costs(module):
+    history = historical_agent_costs(module)
+    if history is None:
+        return []
+    if history.get("error"):
+        return ["", "Historical cost reference: task reports cannot be read; no data was used for recommendations."]
+    out = ["", "Historical cost reference — local task reports, cumulative, not a bill or forecast:"]
+    coverage = (100.0 * history["attributed"] / history["calls"]) if history["calls"] else 0.0
+    out += _wrap("  Coverage: ", "%d/%d calls explicitly attributed (%.1f%%); %d reports read, %d skipped. "
+                 "Unattributed and legacy calls are not assigned to an agent; reports are not deduplicated."
+                 % (history["attributed"], history["calls"], coverage, history["files"], history["skipped"]))
+    if history["truncated"]:
+        out += _wrap("  ", "Directory scan capped at 1,000 entries; additional entries were not counted.")
+    for name, row in sorted(history["agents"].items(), key=lambda item: (-item[1]["usd"], item[0])):
+        if row["calls"]:
+            amount = "$%.4f recorded estimate" % row["usd"] if row["priced"] else "no priced calls"
+            out += _wrap("  ", "%s: %s; %d calls, %d priced / %d unpriced%s" % (
+                name, amount, row["calls"], row["priced"], row["unpriced"],
+                " (partial)" if row["unpriced"] else ""))
+    out += _wrap("  ", "Historical usage covers different tasks and models; it does not predict savings or affect "
+                 "the recommendation.")
     return out
 
 
@@ -4900,7 +5060,7 @@ def render_draft_next(phase, proposal_id_hint=True):
     return [""] + _wrap("Next: ", text, indent="", style="boldcyan")
 
 
-def render_draft_step(ctx, rows, draft, by_route, st, legend=False):
+def render_draft_step(ctx, rows, draft, by_route, st, legend=False, history=None):
     """Everything shown after a draft step, by phase: the table, the short
     reasons and benchmark comparisons, then the /model checks (verify), the effective
     routing IF you type yes (final) or the kept routing (none)."""
@@ -4911,6 +5071,8 @@ def render_draft_step(ctx, rows, draft, by_route, st, legend=False):
              "none": "Mapping — nothing to apply:"}
     out = render_draft_table(ctx, rows, draft, by_route, heads[phase])
     out += render_draft_notes(ctx, rows, draft, by_route)
+    if history:
+        out += history
     if legend:
         out += render_draft_legend()
     if phase == "verify":
@@ -5602,7 +5764,8 @@ def _propose_draft(paths, ctx, now, details=False):
         print("\n".join(out))
         return EXIT_REFUSED
     st = _freeze_draft(paths, ctx, rows, alternatives, draft, by_route, now, now + PROPOSAL_TTL_SECONDS)
-    out += render_draft_step(ctx, rows, draft, by_route, st, legend=bool(alternatives))
+    out += render_draft_step(ctx, rows, draft, by_route, st, legend=bool(alternatives),
+                             history=render_historical_agent_costs(ctx["module"]))
     if details:
         out += render_proposal(ctx, rows, unassessed, new_models)
     print("\n".join(out))

@@ -548,14 +548,27 @@ is only a proposal; nothing is selected or applied until you accept rows
 and then type `yes`. **Why (short)** shows the benchmark, model scores
 (up to four decimal places), reasoning effort and direction (including
 ties) for counted comparisons with offered, blocked, and other considered
-candidates, whether the row has a draft or is kept. For an offered,
+candidates, whether the row has a draft or is kept. It also labels
+exact-effort Terminal-Bench 4.1 leaderboard comparisons as context only,
+including their source and result dates; they never influence a route's
+recommendation. For an offered,
 blocked cheaper, or otherwise considered pair with no counted result, it
 can also show one bundled comparison with both scores, the measured effort,
 evaluator, source and original publication date. For example, the Sonnet 5.5 /
 GPT-6.1 Terra Terminal-Bench 4.0 comparison was evaluated by OpenAI and is
 vendor-reported via MultiAI: context only, not counted or a test-review
 benchmark. Bundled citations are never refreshed and do not affect
-recommendations. `d` shows full sources and context.
+recommendations. `d` shows full sources and context. If local task reports
+exist, the draft also shows cumulative recorded estimates and explicitly
+attributed call coverage by agent. This is not a bill or forecast: reports
+may overlap, legacy/unknown calls cannot be attributed, and unpriced calls
+make totals incomplete. It does not influence the recommendation or leave
+the machine.
+Only reconciled local reports are included; unreadable, malformed, linked
+or oversized files are skipped and counted. The directory scan is bounded
+to its first 1,000 entries in filesystem order (additional entries are
+not counted); reads are capped at 32 MB per report and 256 MB total.
+These aggregate records are not deduplicated across tasks.
 The flow is: fetch → draft table → accept all / some
 rows, keep rows, or repropose rows (as often as you like, on the same rows)
 → check only the accepted models in `/model` → final `yes` → the subagent
@@ -597,8 +610,10 @@ helper.
    [BenchLeader](https://www.benchleader.com/methodology) and
    [BenchLM](https://benchlm.ai/score-sources) pages for
    `claude-sonnet-5.5` vs `gpt-6.1-terra` and `gpt-6.1-sol` vs
-   `gpt-6.2-sol`, plus BenchLeader's FrontierCode 2.0 leaderboard, whose
-   rows state each model's reasoning effort and result date). See
+   `gpt-6.2-sol`, plus BenchLeader's FrontierCode 2.0 and Terminal-Bench 4.1
+   leaderboards, whose rows state each model's reasoning effort and result
+   date). The Terminal-Bench leaderboard is reference only for every route.
+   See
    [Third-party comparisons](#third-party-comparisons-in-menu-p) below for
    what is fetched, how it is parsed, **which results count for which
    route** and its limits. Counted results can make an option *visible*
@@ -989,12 +1004,12 @@ prints a `PROPOSAL` id so options can be selected.
 - **What is fetched.** Only the exact HTTPS URLs listed in
   `bin/copilot_model_benchmarks.py`: one reviewed comparison page per
   provider and model pair (`PAIRS`; the BenchLeader pages via their
-  published `.md` alternate, BenchLM via `Accept: text/markdown`) and one
-  reviewed leaderboard page (`BOARDS`: BenchLeader's
+  published `.md` alternate, BenchLM via `Accept: text/markdown`) and two
+  reviewed leaderboard pages (`BOARDS`: BenchLeader's
   [FrontierCode 2.0 (AA)](https://www.benchleader.com/benchmarks/aa_frontiercode_20)
-  board, on the same already-reviewed host, because only it states each
-  model's reasoning effort *and* the date of each result — the comparison
-  pages compare at `max` only). No URL is built from your input,
+  and [Terminal-Bench 4.1 (AA)](https://www.benchleader.com/benchmarks/aa_terminalbench_41)
+  boards, which state each model's reasoning effort *and* the date of each
+  result; the Terminal board is always reference only). No URL is built from your input,
   settings, models or remote content, and no generic URL can be added
   from the command line. The GET happens automatically whenever `p`
   (or `propose`/`preview` without `--offline`) runs; no cookies,
@@ -1025,8 +1040,8 @@ prints a `PROPOSAL` id so options can be selected.
   BenchLeader comparison allowlist also reads the separate **SWE Atlas
   v1.1: Test Writing** row (Scale AI SEAL). The leaderboard parser checks
   the canonical URL, the exact title and the exact "Published by" line
-  (Artificial Analysis) and reads, for the four registered models only
-  (`claude-sonnet-5.5`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6.2-sol`),
+  (Artificial Analysis) and reads, for the five registered models only
+  (`claude-sonnet-5.5`, `claude-opus-5.5`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6.2-sol`),
   each row's model, stated effort (from the row's own link and label),
   score and result publication date; a registered model's row in any
   other shape, a repeated model/effort row or an invalid value or date is
@@ -1067,7 +1082,7 @@ prints a `PROPOSAL` id so options can be selected.
      | FrontierCode 2.0 | `coder`, `coder.small_casual`, `intermediate-coder`, `senior-coder` | agentic code changes in real repositories, graded on whether a maintainer would merge them |
      | SWE Atlas v1.1 (overall) | `coder`, `coder.small_casual`, `intermediate-coder`, `senior-coder` | real-codebase Q&A, test writing and refactoring combined |
      | SWE Atlas v1.1: Test Writing | `tester` | writing tests for existing code — **not** test-coverage review |
-     | Terminal-Bench (all variants) | `task` | agentic terminal tasks across many domains |
+     | Terminal-Bench (comparison pages only) | `task` | agentic terminal tasks across many domains; the Terminal-Bench 4.1 leaderboard is context only for every route |
 
      No reviewed source measures code review (`reviewer`,
      `reviewer.stronger`), test-coverage review (`test-reviewer`),
@@ -1082,8 +1097,8 @@ prints a `PROPOSAL` id so options can be selected.
      route's levels (current model and option);
   5. both results carry a stated result date that is not in the future
      and at most **90 days** old (a conservative policy: older or undated
-     results are context only — so today only the leaderboard, whose rows
-     carry result dates, can count; the comparison pages state no result
+     results are context only — so today only the FrontierCode leaderboard,
+     whose rows carry result dates, can count; the comparison pages state no result
      date).
 
   The same underlying run republished by several sources (e.g.

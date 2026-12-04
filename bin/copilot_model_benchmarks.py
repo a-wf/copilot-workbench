@@ -242,6 +242,25 @@ BOARDS = (
               "2026-12-02); not the Copilot CLI harness. Scores as republished by BenchLeader (not cross-checked "
               "against Artificial Analysis' own chart, which is not machine-readable)",
      "models": (("claude-sonnet-5.5", "Claude Sonnet 5.5", "claude-sonnet-5-5", "Anthropic"),
+                ("claude-opus-5.5", "Claude Opus 5.5", "claude-opus-5-5", "Anthropic"),
+                ("gpt-6.1-terra", "GPT-6.1 Terra", "gpt-6-1-terra", "OpenAI"),
+                ("gpt-6.1-sol", "GPT-6.1 Sol", "gpt-6-1-sol", "OpenAI"),
+                ("gpt-6.2-sol", "GPT-6.2 Sol", "gpt-6-2-sol", "OpenAI"))},
+    {"id": "benchleader-board:aa-terminal-bench-4.1", "provider": "benchleader",
+     "url": "https://www.benchleader.com/benchmarks/aa_terminalbench_41.md",
+     "page": "https://www.benchleader.com/benchmarks/aa_terminalbench_41",
+     "layout": "benchleader-board-md-v1",
+     "title": "Terminal-Bench 4.1 (AA) leaderboard",
+     "publisher_line": ("**Published by**: "
+                        "[Artificial Analysis](https://artificialanalysis.ai/evaluations/terminalbench-4-1)"),
+     "metric": ("terminal_bench_41_aa_board", "Terminal-Bench 4.1", "Artificial Analysis", "%", "benchmark"),
+     "family": "terminal-bench", "run": "artificial-analysis:terminal-bench-4.1",
+     "reference_only": True,
+     "evaluator": "Artificial Analysis; results republished by BenchLeader",
+     "setup": "Artificial Analysis' Terminal-Bench 4.1: 66 terminal tasks across several domains, "
+              "mini-swe-agent, three attempts per task; not the Copilot CLI harness",
+     "models": (("claude-sonnet-5.5", "Claude Sonnet 5.5", "claude-sonnet-5-5", "Anthropic"),
+                ("claude-opus-5.5", "Claude Opus 5.5", "claude-opus-5-5", "Anthropic"),
                 ("gpt-6.1-terra", "GPT-6.1 Terra", "gpt-6-1-terra", "OpenAI"),
                 ("gpt-6.1-sol", "GPT-6.1 Sol", "gpt-6-1-sol", "OpenAI"),
                 ("gpt-6.2-sol", "GPT-6.2 Sol", "gpt-6-2-sol", "OpenAI"))},
@@ -1411,7 +1430,8 @@ def _board_entry(st, current, candidate, current_effort, candidate_effort, route
             "age": st["age"], "status": st["status"],
             "efforts": {current: current_effort if cur_ok else None, candidate: candidate_effort if cand_ok else None},
             "requested_efforts": {current: current_effort, candidate: candidate_effort},
-            "metrics": [metric], "setup_matches": comparable, "setup": board["setup"], "evaluator": board["evaluator"]}
+            "metrics": [metric], "setup_matches": comparable, "setup": board["setup"], "evaluator": board["evaluator"],
+            "reference_only": board.get("reference_only", False)}
 
 
 def _count(entry, x, today):
@@ -1420,6 +1440,8 @@ def _count(entry, x, today):
         return "copy not fresh (retrieved over 24 h ago or future-dated) — reference only"
     if not x["comparable"]:
         return "not comparable: %s" % x["why_not"]
+    if entry.get("reference_only"):
+        return "reviewed for context only — never used to recommend a model"
     if not x["relevant"]:
         return x["relevance"]
     if x["run"].startswith("unknown:"):
@@ -1506,6 +1528,8 @@ def comparison(bctx, current, candidate, current_effort=None, candidate_effort=N
     # REFUTE a counted one, never to make anything count.
     stated = {}
     for e in out["fresh"]:
+        if e.get("reference_only"):
+            continue
         for x in e["metrics"]:
             if x["run"].startswith("unknown:"):
                 continue
@@ -1515,6 +1539,8 @@ def comparison(bctx, current, candidate, current_effort=None, candidate_effort=N
                     stated.setdefault((x["run"], side, obs[0]), set()).add(obs[1])
     disputed = {k for k, values in stated.items() if len(values) > 1}
     for e in out["fresh"]:
+        if e.get("reference_only"):
+            continue
         for x in e["metrics"]:
             keys = [(x["run"], side, x["observed"][side][0]) for side in ("current", "candidate")
                     if x["observed"].get(side) is not None]

@@ -6,6 +6,15 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+### Changed — menu `p` comparison context
+
+- Add Opus to the reviewed FrontierCode leaderboard and show dated
+  Terminal-Bench 4.1 comparisons as context only, without using that board
+  to rank recommendations.
+- Explain kept rows and counted source dates, and display bounded,
+  read-only local agent cost aggregates with attribution and coverage
+  caveats. Historical costs do not affect proposals.
+
 ### Added — `intermediate-coder` alternative implementer
 
 - New custom agent `agents/intermediate-coder.agent.md` (`gpt-6.2-sol`,

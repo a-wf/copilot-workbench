@@ -3002,19 +3002,23 @@ class TestProposalScopedReview(LiveRefreshCase):
 BENCHMARK_HELPER = ROOT / "bin" / "copilot_model_benchmarks.py"
 SONNET = "claude-sonnet-5.5"
 TERRA = "gpt-6.1-terra"
+OPUS = "claude-opus-5.5"
 BOARD_PAGE = "https://www.benchleader.com/benchmarks/aa_frontiercode_20"
+TERMINAL_BOARD_PAGE = "https://www.benchleader.com/benchmarks/aa_terminalbench_41"
 APPROVED_BENCHMARK_URLS = (
     "https://www.benchleader.com/compare/claude-sonnet-5-5-vs-gpt-6-1-terra.md",
     "https://www.benchleader.com/compare/gpt-6-1-sol-vs-gpt-6-2-sol.md",
     "https://benchlm.ai/compare/claude-sonnet-5-5-vs-gpt-6-1-terra",
     "https://benchlm.ai/compare/gpt-6-1-sol-vs-gpt-6-2-sol",
     BOARD_PAGE + ".md",
+    TERMINAL_BOARD_PAGE + ".md",
 )
 BOARD_MODELS = {
     SOL: ("GPT-6.1 Sol", "gpt-6-1-sol", "OpenAI"),
     NEW: ("GPT-6.2 Sol", "gpt-6-2-sol", "OpenAI"),
     SONNET: ("Claude Sonnet 5.5", "claude-sonnet-5-5", "Anthropic"),
     TERRA: ("GPT-6.1 Terra", "gpt-6-1-terra", "OpenAI"),
+    OPUS: ("Claude Opus 5.5", "claude-opus-5-5", "Anthropic"),
 }
 
 
@@ -3060,14 +3064,17 @@ def comparison_fixture(pair, values=None, efforts=("max", "max"), updated=True,
     return ("\n".join(lines) + "\n").encode()
 
 
-def board_fixture(rows=None):
+def board_fixture(rows=None, terminal=False):
     """Synthetic scores/dates in the reviewed FrontierCode Markdown shape."""
     if rows is None:
         rows = ((SOL, "medium", "71%", "2026-10-19"), (NEW, "medium", "82%", "2026-11-05"),
                 (SOL, "xhigh", "74%", "2026-10-20"), (NEW, "xhigh", "84%", "2026-11-06"),
                 (SONNET, "high", "68%", "2026-10-21"), (TERRA, "high", "79%", "2026-11-07"))
-    lines = ["---", "url: " + BOARD_PAGE, "---", "# FrontierCode 2.0 (AA) leaderboard",
-             "**Published by**: [Artificial Analysis](https://artificialanalysis.ai/evaluations/frontiercode-2-0)",
+    page = TERMINAL_BOARD_PAGE if terminal else BOARD_PAGE
+    title = "Terminal-Bench 4.1" if terminal else "FrontierCode 2.0"
+    evaluator = "terminalbench-4-1" if terminal else "frontiercode-2-0"
+    lines = ["---", "url: " + page, "---", "# %s (AA) leaderboard" % title,
+             "**Published by**: [Artificial Analysis](https://artificialanalysis.ai/evaluations/%s)" % evaluator,
              "**Data as of**: 16 November 2026",
              "| # | Model | Score | Index | Published |", "|---|---|---|---|---|"]
     for i, (model, effort, value, published) in enumerate(rows, 1):
@@ -3077,6 +3084,126 @@ def board_fixture(rows=None):
                      (i, name, link, "no reasoning" if effort == "none" else effort, link,
                       developer, value, published))
     return ("\n".join(lines) + "\n").encode()
+
+
+class TestHistoricalAgentCosts(RefreshCase):
+    def report(self, name, data):
+        path = Path(self.pricing.TASKS_DIR) / (name + ".json")
+        self.write_json(path, data)
+        return path
+
+    def test_attributed_legacy_unpriced_and_invalid_reports_are_read_only(self):
+        report = {"totals": {"call_count": 5}, "attribution": {
+            "schema_version": 2, "legacy": {"call_count": 1},
+            "unknown": {"unknown": {"call_count": 1}}, "observed_invocations": {},
+            "attributed": {
+                "senior-coder": {"usage": {"call_count": 2}, "official_cost": {
+                    "priced_calls": 1, "unpriced_calls": 1, "usd": 3.25}},
+                "coder": {"usage": {"call_count": 1}, "official_cost": {
+                    "priced_calls": 0, "unpriced_calls": 1, "usd": 0}},
+            }}}
+        path = self.report("private-task", report)
+        self.report("old", {"totals": {"call_count": 2}})
+        self.report("v1", {"totals": {"call_count": 1}, "attribution": {
+            "schema_version": 1, "legacy": {"call_count": 1}, "unknown": {},
+            "observed_invocations": {}}})
+        self.report("malformed", {"totals": {"call_count": 1}, "attribution": []})
+        bad_cost = copy.deepcopy(report)
+        bad_cost["attribution"]["attributed"]["coder"]["official_cost"]["usd"] = 9
+        self.report("bad-cost", bad_cost)
+        bad_v1 = copy.deepcopy(report)
+        bad_v1["attribution"]["schema_version"] = 1
+        self.report("bad-v1", bad_v1)
+        before = path.read_bytes()
+        history = self.mod.historical_agent_costs(self.pricing)
+        self.assertEqual((history["files"], history["skipped"], history["attributed"], history["calls"]),
+                         (3, 3, 3, 8))
+        text = "\n".join(self.mod.render_historical_agent_costs(self.pricing))
+        for expected in ("3/8", "senior-coder", "$3.2500", "1 priced / 1 unpriced",
+                         "coder: no priced calls", "not deduplicated", "does not predict"):
+            self.assertIn(expected, text)
+        self.assertNotIn("private-task", text)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_invalid_or_unbounded_files_do_not_break_draft(self):
+        root = Path(self.pricing.TASKS_DIR)
+        root.mkdir(parents=True)
+        self.write(root / "broken.json", "{bad")
+        self.write(root / "huge-number.json", '{"totals":{"call_count":' + "9" * 400 + '}}')
+        (root / "link.json").symlink_to(root / "broken.json")
+        with (root / "large.json").open("wb") as stream:
+            stream.truncate(32_000_001)
+        history = self.mod.historical_agent_costs(self.pricing)
+        self.assertEqual((history["files"], history["skipped"]), (0, 4))
+
+    def test_directory_scan_stops_after_first_1001_entries(self):
+        @contextlib.contextmanager
+        def fake_scandir(_root):
+            def entries():
+                for _ in range(1001):
+                    entry = mock.Mock()
+                    entry.name = "ignore.txt"
+                    yield entry
+                raise AssertionError("directory scan exceeded its cap")
+            yield entries()
+
+        with mock.patch.object(self.mod.os, "scandir", fake_scandir):
+            history = self.mod.historical_agent_costs(self.pricing)
+            text = "\n".join(self.mod.render_historical_agent_costs(self.pricing))
+        self.assertTrue(history["truncated"])
+        self.assertIn("additional entries were not counted", text)
+
+    def test_cumulative_read_budget_skips_later_reports(self):
+        root = Path(self.pricing.TASKS_DIR)
+        root.mkdir(parents=True)
+        for i in range(8):
+            with (root / ("%d.json" % i)).open("wb") as stream:
+                stream.truncate(32_000_000)
+        self.write(root / "8.json", "0")
+        real_fdopen = os.fdopen
+        reads = []
+
+        @contextlib.contextmanager
+        def tracked_fdopen(fd, mode):
+            with real_fdopen(fd, mode) as stream:
+                wrapped = mock.Mock(wraps=stream)
+                reads.append(wrapped.read)
+                yield wrapped
+
+        with mock.patch.object(self.mod.os, "fdopen", tracked_fdopen), \
+                mock.patch.object(self.mod, "parse_json_bytes", wraps=self.mod.parse_json_bytes) as parse:
+            history = self.mod.historical_agent_costs(self.pricing)
+        self.assertEqual(parse.call_count, 8)
+        self.assertEqual(len(reads), 9)
+        self.assertTrue(all(read.called for read in reads[:8]))
+        self.assertFalse(reads[8].called)
+        self.assertEqual((history["files"], history["skipped"]), (0, 9))
+
+    def test_bad_rows_do_not_partially_aggregate_and_unknown_agent_is_private(self):
+        def attributed(agent, calls, priced, unpriced, usd):
+            return {agent: {"usage": {"call_count": calls}, "official_cost": {
+                "priced_calls": priced, "unpriced_calls": unpriced, "usd": usd}}}
+
+        def task(entries, total):
+            return {"totals": {"call_count": total}, "attribution": {
+                "schema_version": 2, "legacy": {}, "unknown": {}, "observed_invocations": {},
+                "attributed": entries}}
+
+        self.report("valid", task(attributed("private-agent-name", 1, 1, 0, 2.5), 1))
+        good = attributed("coder", 1, 1, 0, 1)
+        for index, bad in enumerate((
+                attributed("tester", 1, 1, 0, -1),
+                attributed("tester", 1, 2, 0, 1),
+                attributed("tester", 1, 1, 0, float("inf")),
+                attributed("tester", True, 1, 0, 1))):
+            self.report("bad-%d" % index, task(dict(good, **bad), 2))
+        self.report("unreconciled", task(good, 3))
+        history = self.mod.historical_agent_costs(self.pricing)
+        self.assertEqual((history["files"], history["skipped"], history["calls"]), (1, 5, 1))
+        self.assertNotIn("coder", history["agents"])
+        text = "\n".join(self.mod.render_historical_agent_costs(self.pricing))
+        self.assertIn("other / main session: $2.5000", text)
+        self.assertNotIn("private-agent-name", text)
 
 
 class TestPublicBenchmarkEvidence(unittest.TestCase):
@@ -3101,6 +3228,8 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
         self.calls.append((url, timeout, max_bytes, deadline))
         if url == BOARD_PAGE + ".md":
             return board_fixture()
+        if url == TERMINAL_BOARD_PAGE + ".md":
+            return board_fixture(((OPUS, "high", "56%", "2026-10-19"),), terminal=True)
         pair = next(p for p in self.b.PAIRS if p["url"] == url)
         return comparison_fixture(pair)
 
@@ -3120,6 +3249,26 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
         for p in self.b.SOURCES:
             self.assertTrue(p["url"].startswith("https://"))
             self.assertNotRegex(p["url"], r"[@?#]")
+
+    def test_opus_frontier_comparison_and_terminal_context_never_votes(self):
+        coding = board_fixture(((OPUS, "high", "36%", "2026-10-19"),
+                                (NEW, "high", "40%", "2026-11-05")))
+        terminal = board_fixture(((OPUS, "high", "56%", "2026-10-19"),
+                                  (NEW, "high", "58%", "2026-11-05")), terminal=True)
+        pages = {BOARD_PAGE + ".md": coding, TERMINAL_BOARD_PAGE + ".md": terminal}
+        ctx = self.refreshed(fetcher=lambda url, *args: pages.get(url, b"unavailable"))
+        for route in ("senior-coder", "intermediate-coder", "task"):
+            result = self.b.comparison(ctx, OPUS, NEW, "high", "high", route)
+            entries = {e["pair_id"]: e for e in result["fresh"]}
+            frontier = entries[self.b.BOARDS[0]["id"]]["metrics"][0]
+            terminal_metric = entries[self.b.BOARDS[1]["id"]]["metrics"][0]
+            self.assertEqual((frontier["current"], frontier["candidate"]), (36.0, 40.0))
+            self.assertEqual(frontier["counted"], route != "task")
+            self.assertEqual((terminal_metric["current"], terminal_metric["candidate"]), (56.0, 58.0))
+            self.assertFalse(terminal_metric["counted"])
+            self.assertIn("context only", terminal_metric["not_counted"])
+        mismatched = self.b.comparison(ctx, OPUS, NEW, "medium", "high", "senior-coder")
+        self.assertFalse(mismatched["counted"])
 
     def test_fetch_all_fresh_attributable_values_no_average_or_winner(self):
         ctx = self.refreshed()
@@ -3293,7 +3442,7 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
         self.assertIn("estimated", metric["why_not"])
 
     def test_board_identity_header_and_publisher_must_match(self):
-        board, = self.b.BOARDS
+        board = self.b.BOARDS[0]
         raw = board_fixture()
         for old, new in ((board["page"].encode(), b"https://wrong.invalid/board"),
                          (b"2.0 (AA) leaderboard", b"2.1 (AA) leaderboard"),
@@ -3304,7 +3453,7 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
                 self.b.parse_board(board, raw.replace(old, new))
 
     def test_board_rejects_bad_rows_without_losing_other_exact_levels(self):
-        board, = self.b.BOARDS
+        board = self.b.BOARDS[0]
         first = (SOL, "medium", "0%", "2026-10-19")
         second = (NEW, "medium", "100%", "2026-11-05")
         duplicate = (NEW, "xhigh", "93%", "2026-11-06")
@@ -3335,7 +3484,7 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
                                                           "conflict": True}})
 
     def test_malformed_board_duplicates_quarantine_only_the_affected_slots_in_either_order(self):
-        board, = self.b.BOARDS
+        board = self.b.BOARDS[0]
         good = board_fixture()
         original = self.b.parse_board(board, good)["results"]
         lines = good.splitlines()
@@ -3364,7 +3513,7 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
                     self.assertEqual(self.b.parse_board(board, raw)["results"], expected)
 
     def test_board_rows_missing_outer_delimiters_do_not_end_table_or_hide_duplicates(self):
-        board, = self.b.BOARDS
+        board = self.b.BOARDS[0]
         good = board_fixture()
         original = self.b.parse_board(board, good)["results"]
         lines = good.splitlines()
@@ -3389,7 +3538,7 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
                     self.assertEqual(self.b.parse_board(board, raw)["results"], expected)
 
     def test_blank_or_heading_ends_board_table_before_later_model_links(self):
-        board, = self.b.BOARDS
+        board = self.b.BOARDS[0]
         good = board_fixture()
         expected = self.b.parse_board(board, good)["results"]
         duplicate = next(line for line in good.splitlines() if b"gpt-6-2-sol#medium" in line)
@@ -3401,7 +3550,7 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
                 self.assertEqual(self.b.parse_board(board, raw)["results"], expected)
 
     def test_overlong_board_row_refuses_page_instead_of_ending_table(self):
-        board, = self.b.BOARDS
+        board = self.b.BOARDS[0]
         good = board_fixture()
         lines = good.splitlines()
         first_row = next(i for i, line in enumerate(lines) if line.startswith(b"| 1 |"))
@@ -3418,7 +3567,7 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
                     self.b.parse_board(board, raw)
 
     def test_board_row_cap_excludes_only_the_first_header_separator(self):
-        board, = self.b.BOARDS
+        board = self.b.BOARDS[0]
         first = (SOL, "medium", "71%", "2026-10-19")
         ignored = ("unreviewed-model", "medium", "10%", "2026-11-05")
         minimal = board_fixture((first,))
@@ -3440,7 +3589,7 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
                             self.b.parse_board(board, raw)
 
     def test_board_cache_round_trip_and_tampered_result_fields_fail_closed(self):
-        board, = self.b.BOARDS
+        board = self.b.BOARDS[0]
         key = board["id"]
         ctx = self.refreshed()
         record = ctx["boards"][key]["record"]
@@ -3460,7 +3609,7 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
                 self.assertIsNotNone(warning)
 
     def test_offline_cache_from_older_board_parsers_is_ignored(self):
-        board, = self.b.BOARDS
+        board = self.b.BOARDS[0]
         self.assertTrue(self.compared(self.refreshed(), "medium")["supports"])
         good = json.loads(self.cache.read_bytes())
         # V1 predates ambiguity quarantine; v2 still stopped on a missing
@@ -3571,7 +3720,7 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
         ctx = self.refreshed()
         # Model a second dated republisher without adding it to the real
         # fetch allowlist. The shipped comparison-page copy has no dates.
-        original, = ctx["boards"].values()
+        original = ctx["boards"][self.b.BOARDS[0]["id"]]
         copied = copy.deepcopy(original)
         ctx["boards"]["fixture-second-dated-copy"] = copied
         self.assertEqual(len(self.compared(ctx, "medium")["counted"]), 1)
@@ -3579,6 +3728,17 @@ class TestPublicBenchmarkEvidence(unittest.TestCase):
         comp = self.compared(ctx, "medium")
         self.assertEqual(comp["conflicts"], ["FrontierCode 2.0"])
         self.assertEqual((comp["verdict"], comp["counted"]), ("none", []))
+
+    def test_reference_only_board_cannot_refute_a_counted_run(self):
+        ctx = self.refreshed()
+        original = ctx["boards"][self.b.BOARDS[0]["id"]]
+        copied = copy.deepcopy(original)
+        copied["board"]["reference_only"] = True
+        copied["record"]["results"][NEW]["medium"]["value"] = 1
+        ctx["boards"]["fixture-reference"] = copied
+        result = self.compared(ctx, "medium")
+        self.assertEqual((result["verdict"], result["conflicts"]), ("favours", []))
+        self.assertEqual(len(result["counted"]), 1)
 
     def test_fresh_undated_frontiercode_copy_can_refute_but_not_vote(self):
         pair = next(p for p in self.b.PAIRS if p["provider"] == "benchleader"
@@ -4009,6 +4169,9 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
         self.benchmark_fetches.append((url, timeout, max_bytes))
         if url == BOARD_PAGE + ".md":
             return self.benchmark_pages.get(url, board_fixture())
+        if url == TERMINAL_BOARD_PAGE + ".md":
+            return self.benchmark_pages.get(url, board_fixture(
+                ((OPUS, "high", "56%", "2026-10-19"),), terminal=True))
         pair = next(p for p in self.b.PAIRS if p["url"] == url)
         return self.benchmark_pages.get(url) or comparison_fixture(
             pair, efforts=tuple(self.benchmark_efforts[mid] for mid, _ in pair["models"]))
@@ -4303,7 +4466,7 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
                 self.assertEqual(rc, 3, out + err)
                 self.assertEqual(self.benchmark_fetches, [])
                 self.assertEqual(Path(self.paths.benchmarks).read_bytes(), before)
-                self.assertIn("5 of 5 reviewed live pages fresh", out)
+                self.assertIn("6 of 6 reviewed live pages fresh", out)
 
     def test_stale_future_and_malformed_comparisons_cannot_offer_premium_options(self):
         for age in (DAY + 1, -1):
@@ -4913,6 +5076,9 @@ class TestDraftMapping(LiveRefreshCase):
             # Keep these transaction tests price-led; no shipped route runs
             # these two models at max, unlike the focused policy cases.
             return board_fixture(((SOL, "max", "70%", "2026-10-19"), (NEW, "max", "80%", "2026-11-05")))
+        if url == TERMINAL_BOARD_PAGE + ".md":
+            return self.benchmark_pages.get(url, board_fixture(
+                ((OPUS, "high", "56%", "2026-10-19"),), terminal=True))
         pair = next(p for p in self.b.PAIRS if p["url"] == url)
         # Other/unspecified effort is context only, not evidence of quality.
         return self.benchmark_pages.get(url, comparison_fixture(pair, efforts=("max", "max")))
@@ -4950,6 +5116,26 @@ class TestDraftMapping(LiveRefreshCase):
 
     def calls(self):
         return (list(self.fetches), list(self.docs_fetches), list(self.benchmark_fetches))
+
+    def test_historical_display_does_not_change_frozen_draft_or_evidence(self):
+        first, first_out = self.draft()
+        report_path = Path(self.pricing.TASKS_DIR) / "private-task-identifier.json"
+        report = {"totals": {"call_count": 1}, "attribution": {
+            "schema_version": 2, "legacy": {}, "unknown": {}, "observed_invocations": {},
+            "attributed": {"private-agent-identifier": {
+                "usage": {"call_count": 1}, "official_cost": {
+                    "priced_calls": 1, "unpriced_calls": 0, "usd": 3}}}}}
+        self.write_json(report_path, report)
+        before = report_path.read_bytes()
+        second, out = self.draft()
+        self.assertIn("other / main session: $3.0000", out)
+        self.assertNotIn("private-task-identifier", out)
+        self.assertNotIn("private-agent-identifier", out)
+        self.assertEqual(report_path.read_bytes(), before)
+        for field in ("draft", "digests", "evidence_digest", "selected", "overrides", "route_changes"):
+            self.assertEqual(first[field], second[field], field)
+        for marker in ("DRAFT", "CHECK", "LEVEL", "REVIEW", "SELECTED", "ALTERNATIVE", "VERIFY"):
+            self.assertEqual(self.machine(first_out, marker), self.machine(out, marker), marker)
 
     def assert_original(self, first, doc, evidence=True):
         for field in ("created_epoch", "expires_epoch", "digests", "snapshot_id"):
@@ -5373,6 +5559,21 @@ class TestDraftRecommendationPolicy(LiveRefreshCase):
             pair, efforts=(effort, effort),
             values=(("FrontierCode 2.0 (AA)", "Artificial Analysis", current, candidate),))
 
+    def test_terminal_context_is_shown_without_changing_coding_ranking(self):
+        self.source_metrics("70%", "80%")
+        ctx, row, ranking = self.ranking()
+        baseline = [(a["model"], basis) for a, basis in ranking]
+        self.benchmark_pages[TERMINAL_BOARD_PAGE + ".md"] = board_fixture((
+            (SOL, "medium", "91%", "2026-10-19"),
+            (NEW, "medium", "11%", "2026-11-05")), terminal=True)
+        Path(self.paths.benchmarks).unlink(missing_ok=True)
+        ctx, row, ranking = self.ranking()
+        self.assertEqual([(a["model"], basis) for a, basis in ranking], baseline)
+        text = "\n".join(self.mod._draft_benchmark_notes(ctx, row, None))
+        for expected in ("Terminal-Bench 4.1", "context only (not counted)", "91%", "11%",
+                         "2026-10-19", "2026-11-05", TERMINAL_BOARD_PAGE):
+            self.assertIn(expected, text)
+
     def ranking(self, key="coder", ages=None, benchmark_age=0):
         ctx = self.context(ages, benchmark_age)
         row = self.rows(ctx)[key]
@@ -5395,7 +5596,7 @@ class TestDraftRecommendationPolicy(LiveRefreshCase):
         for token in (" coder — ", "reference only", "medium", f"{SOL} {current} vs {NEW} {candidate}"):
             self.assertIn(token, line)
         self.assertEqual("kept" in line, kept, line)
-        self.assertTrue(line.endswith(verdict), line)
+        self.assertIn("— " + verdict + ";", line)
 
     def set_fixture_route(self, key, model, effort):
         text = self.routing.read_text()
@@ -5673,7 +5874,7 @@ class TestDraftRecommendationPolicy(LiveRefreshCase):
                     # The reviewed registry currently has one dated board.
                     # Exercise a separate dated coding run at the comparison
                     # seam without adding URLs or altering production policy.
-                    source, = ctx["benchmarks"]["boards"].values()
+                    source = ctx["benchmarks"]["boards"][self.b.BOARDS[0]["id"]]
                     extra = copy.deepcopy(source)
                     extra["board"]["run"] = "fixture:second-dated-coding-run"
                     extra["record"]["results"][NEW]["medium"]["value"] = 90
