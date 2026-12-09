@@ -6,6 +6,20 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-09
+
+### Known safety issues — session exit
+
+- Independent review identified unresolved risks of selecting the wrong
+  session for deletion, recreating a deleted session, and losing reports
+  during interruption. Do not launch or resume sessions through `copilot-s`
+  until these issues are fixed.
+
+### Changed — session exit
+
+- Show the keep, rename, or delete prompt before completing session reports;
+  report processing still finishes before the selected action is applied.
+
 ### Changed — menu `p` comparison context
 
 - Add Opus to the reviewed FrontierCode leaderboard and show dated
