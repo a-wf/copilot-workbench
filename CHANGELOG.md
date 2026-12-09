@@ -6,6 +6,38 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-09
+
+### Known safety issues — session exit (still open)
+
+- The session-exit issues listed under 3.1.0 are **not fixed** in this
+  release. Do not launch or resume sessions through `copilot-s` until they
+  are fixed.
+
+### Added — conditional Fusion routing and model pools
+
+- The orchestrator instructions and all eight agents now describe a
+  conditional Fusion/HydraFusion policy: a per-role requested model pool and
+  Auto profile (`efficiency`, `balance`, or `intelligence`). Fusion may only
+  choose from the intersection of the role's pool and the models it offers;
+  an empty intersection never broadens the pool.
+- The pools are requested constraints, **not an active runtime allowlist**.
+  Copilot CLI 1.0.123 does not document an enforceable Fusion allowlist or a
+  per-agent Auto profile, so the existing effective routes stay in use and
+  the unenforced restrictions are disclosed. No `/subagents` setting,
+  frontmatter model, or `config/agent-routing.yaml` value is changed.
+- Pools were re-evaluated on 2026-12-09 using official GitHub Copilot prices
+  and Artificial Analysis FrontierCode 2.0 / Terminal-Bench 4.1 results via
+  BenchLeader. They now include `claude-haiku-5.5` for cheap routes and
+  `gemini-4-hydrogen` (only at verified `high`/`xhigh` effort),
+  `gemini-4-neon` and `gemini-4-carbon` where scores and prices support
+  them. OpenRouter-routed models are excluded.
+- A router-preferred model outside the pool is accepted only when dated
+  evidence shows it is at least as good as the reference model (the best
+  launchable pool model) **and** its official input and output prices are
+  each at most half; third-party-routed models are never accepted.
+  Otherwise the pool is used.
+
 ## [3.1.0] - 2026-12-09
 
 ### Known safety issues — session exit

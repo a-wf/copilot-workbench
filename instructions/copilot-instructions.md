@@ -181,6 +181,10 @@ described above.
 
 ## Hard routing defaults
 
+The conditional Fusion policy below is a requested preference, not a
+replacement for these effective fixed-model defaults until its capability
+and approval gates are satisfied.
+
 When you invoke one of this toolkit's custom agents through the task tool,
 pass the matching hard routing parameters below (`model`,
 `reasoning_effort`, and `context_tier`) in the task call. These values are
@@ -229,6 +233,155 @@ anything else. A model or effort the user explicitly requests for the
 current task still wins. Never edit the generated file, `settings.json`,
 or the refresh state yourself; changes go through `/subagents` or
 `copilot-s` → `p` (undo: `copilot-model-refresh.py reset --yes`).
+
+### Conditional Fusion routing and requested model allowlists
+
+Prefer Copilot Fusion with a role-specific profile and a **runtime-enforced
+model allowlist**, when the installed runtime supports both. Apply the
+same constraints to HydraFusion only if it is explicitly available and its
+controls are documented; do not assume it is an alias for Copilot Fusion.
+Instructions alone cannot constrain either router's internal model choices.
+
+These are requested candidate pools, not configured or verified allowlists.
+The profiles are cost/scope preferences, not benchmark-backed quality or
+savings guarantees. They do not change the fixed defaults above.
+
+| Route | Preferred Auto profile | Requested candidate pool |
+|---|---|---|
+| Main orchestrator | `balance` | `gpt-6.2-sol`, `gpt-6.1-sol`, `claude-sonnet-5.5` |
+| `discovery` | `efficiency` | `gpt-6-luna`, `claude-haiku-5.5`, `gpt-6.1-terra` |
+| `planner` | `balance` | `gpt-6.2-sol`, `gpt-6.1-sol`, `gemini-4-hydrogen`¹ |
+| `coder` | `balance` | `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gemini-4-hydrogen`¹ |
+| `coder.small_casual` | `efficiency` | `gpt-6.1-terra`, `claude-haiku-5.5` |
+| `intermediate-coder` | `balance` | `gpt-6.2-sol`, `gpt-6.1-sol`, `gemini-4-hydrogen`¹ |
+| `senior-coder` | `intelligence` | `claude-opus-5.5`, `gpt-6.2-sol`, `gemini-4-neon`, `gemini-4-carbon` |
+| `reviewer` | `intelligence` | `claude-sonnet-5.5`, `gpt-6.1-terra`, `gemini-4-hydrogen`¹ |
+| `reviewer.stronger` | `intelligence` | `claude-opus-5.5`, `claude-sonnet-5.5`, `gemini-4-neon` |
+| `tester` | `balance` | `gpt-6.2-sol`, `gpt-6.1-sol`, `gemini-4-hydrogen`¹ |
+| `test-reviewer` | `intelligence` | `claude-sonnet-5.5`, `gpt-6.1-terra`, `gemini-4-hydrogen`¹ |
+| Built-in `task` | `efficiency` | `gpt-6-luna`, `claude-haiku-5.5`, `gpt-6.1-terra` |
+
+¹ `gemini-4-hydrogen` counts only when the runtime verifiably applies
+`high` or `xhigh` reasoning effort; at `medium` it scores below
+`gpt-6.1-terra`. Otherwise drop it from the intersection. Effort control
+for Gemini is unverified: the GitHub model catalog reviewed on 2026-11-16
+lists it as not configurable, while this CLI build's task tool offers
+`xhigh` for Hydrogen and Neon.
+
+Pool evidence (2026-12-09): each pool keeps the route's shipped default and
+current effective model. Additions use Artificial Analysis FrontierCode 2.0
+and Terminal-Bench 4.1 scores via BenchLeader, plus official GitHub Copilot
+per-token prices (input/output per 1M tokens):
+
+- `claude-haiku-5.5` costs the same as `gpt-6-luna` ($0.10/$0.50) and
+  scores higher at every published effort.
+- `gemini-4-hydrogen` ($1.50/$7.50) at high scores 36.3%/56.1%.
+  `gpt-6.1-sol` at high scores 36.7%/51.0% and costs $2/$10, so Hydrogen is
+  about equal on FrontierCode, higher on Terminal-Bench, and 25% cheaper.
+- `gemini-4-neon` ($3/$15) at high scores 43.3%/63.6%, above
+  `claude-opus-5.5` at high (35.9%/56.1%) for less.
+- `gemini-4-carbon` costs the same as Opus ($4/$20) and scores
+  40.6%/66.2% at high.
+
+Not added:
+
+- `gemini-3.8-flash` scores below `gpt-6.1-terra`, and its promotional
+  price ends 2026-12-31.
+- `grok-4.7` and `kimi-k3` score far below same-priced or cheaper pool
+  models.
+- `gemini-4-argon` costs the same as Opus but scores 25.7% on FrontierCode.
+- MAI Code models have no current published results.
+- `egym/open_router_us/*` models are excluded because they route through a
+  third party.
+- `claude-fable-5.2` costs twice as much as Opus.
+
+The orchestrator pool is unchanged because these benchmarks do not measure
+orchestration. Benchmark scores are not guarantees, and per-token prices
+are not per-task cost. Re-verify these figures before relying on them.
+
+Selection semantics: a route's effective candidate set is the
+**intersection** of its requested pool and the models the router actually
+offers in this session, after user pins, required models, and organization
+policy. The runtime or orchestrator computes this set before launch; the agent
+and router do not derive it from prose. For example, if `coder` allows
+`xx`, `yy`, `cc` and Fusion offers `xx`, `zz`, `ii`, `dd`, Fusion may only
+select `xx`. If several models remain, Fusion chooses among those models only,
+using the route's profile. If none remain, do not broaden the pool; accept
+a router-preferred model only under the off-pool exception below. Otherwise
+treat the policy as unavailable under rule 4 and disclose that the route's
+pool cannot be satisfied.
+
+Off-pool exception: when Fusion or HydraFusion prefers a model outside the
+role's pool, the orchestrator may accept it only if verified evidence shows
+both of the following. This applies whether or not the intersection is empty.
+The **reference model** is the best-scoring model in the role's requested
+pool that can be launched directly at the same effort, whether or not the
+router currently offers it. The comparison therefore never depends on router
+offers. If the reference cannot be established with dated scores, no
+exception is possible and the pool is used.
+
+1. It is at least as good as the reference model for the role on the
+   role-relevant published benchmarks, measured at the effort that will
+   actually be applied. The evidence must be dated and sourced: FrontierCode
+   2.0 for repository coding and Terminal-Bench 4.1 for terminal or agentic
+   work. It must not be materially worse on either benchmark.
+2. Its official GitHub Copilot input and output per-token prices are each
+   at most **half** those of the reference model in the same context tier.
+
+Never accept an `egym/open_router_*` model or any other model routed through
+a third party, whatever the evidence.
+
+A promotional price counts only if it remains valid for the work;
+otherwise use the published regular price.
+
+The router's preference, a model's self-assessment, and an agent's opinion
+are not evidence. If either condition is unverified, use the pool. Report
+any accepted exception, with its evidence, in the routing update.
+
+Before enabling this preference for a route:
+
+1. Confirm the installed runtime documents an enforceable router allowlist,
+   the requested profile at the needed session/per-agent scope, and the
+   available models. A fallback list in agent frontmatter is only an ordered
+   list to try; it does **not** restrict Fusion's internal choices. Do not
+   treat a model-policy field, model name, or natural-language instruction
+   as evidence that the restriction exists.
+2. Use `/subagents` for controls it actually exposes, with the user's
+   approval. Do not invent slash-command arguments, configuration fields,
+   or task-tool parameters. `efficiency`, `balance`, and `intelligence`
+   refer to `autoTier`; they are not reasoning effort, context tier, or
+   `fusionTier` values. A session-wide setting is not proof of an
+   independent per-agent profile.
+3. Verify the effective route after configuration and reconcile it with
+   the local override rules above. Do not silently override a user pin,
+   required model, or organization policy. If fixed task-call parameters
+   still select another model, Fusion is not active for that call.
+4. If any required capability is unavailable or unverified, retain the
+   existing effective route and disclose which restriction is **not
+   enforced**. Describe the observed mode accurately: a session or agent
+   already on Auto remains on Auto, not a fixed model, and its candidate
+   pool is not proven restricted. Do not claim Fusion is inactive merely
+   because this policy was not applied. Do not silently enable a new
+   unrestricted Fusion route, broaden the pool, or claim to have changed
+   `/subagents`. If the user requires an actually enforced restriction
+   before further work, pause instead of continuing on unverified Auto.
+
+The orchestrator owns launch configuration; an already-running agent
+cannot switch its own underlying model by following prose. Pass the role's
+requested pool/profile and verified enforcement status in the handoff.
+Report that status once in the routing update (not again from every agent),
+for example: `Requested Fusion policy not applied; allowlist and per-agent
+profile not verified; existing route retained: [observed mode].` An agent noticing a
+mismatch must report it rather than pretend it can repair the router.
+Role boundaries, single-implementer ownership, independent review, and
+existing budgets remain unchanged regardless of router.
+
+**Current documentation baseline:** Copilot CLI 1.0.123 documents
+per-agent model selection, ordered frontmatter fallback lists, and Auto
+profiles, but does not establish a Fusion/HydraFusion allowlist or
+per-agent Auto-profile enforcement. Until that is verified, this section
+is a conditional policy only; it does not activate or deactivate Fusion or modify
+`settings.json`, frontmatter model fields, or `config/agent-routing.yaml`.
 
 ### Built-in Task tool route — routine mechanical work
 

@@ -1653,6 +1653,27 @@ documented tradeoffs.
 
 ## Agent pipeline
 
+The orchestrator and all eight agents now include a **conditional Fusion
+policy**: prefer role-specific candidate pools with `efficiency` for cheap
+mapping/mechanical work, `balance` for planning/implementation/testing, and
+`intelligence` for senior implementation and review. The full route table
+is in `instructions/copilot-instructions.md`.
+These are requested constraints, **not an active runtime allowlist**.
+When enforced, Fusion may choose only from the intersection of the role's
+pool and the models it offers; if the intersection is empty, the pool is
+not broadened. A router-preferred model outside the pool is accepted only
+when dated benchmark evidence shows it is at least as good as the best pool
+model **and** its official per-token price is at most half. Pools were
+re-evaluated on 2026-12-09 and now include `claude-haiku-5.5` and Gemini 4
+models where FrontierCode 2.0, Terminal-Bench 4.1, and price support them;
+OpenRouter-routed models are excluded. Fusion/HydraFusion is enabled by this policy only after native allowlist
+and per-agent profile enforcement are verified and configured through
+supported controls. Otherwise the existing effective routes stay in use,
+with the missing restrictions disclosed; an already-active Auto route
+remains Auto and is not claimed to have an enforced candidate pool. Ordered model
+fallback lists are not Fusion allowlists. No `/subagents` settings or
+frontmatter model fields are changed by adding these instructions.
+
 > **Upgrading to this release?** The retired `fixer` agent is deleted
 > from this repo, but a plain `git pull` does not remove it from
 > `~/.copilot/agents/fixer.agent.md` if you already had it installed —
