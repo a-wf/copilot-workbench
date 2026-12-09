@@ -119,6 +119,11 @@ REPORT_EXIT_CODE=""
 REPORT_SESSION_ID=""
 REPORT_LAUNCHED_EPOCH=""
 REPORT_ENDED_EPOCH=""
+# Stop flow (after `copilot` exits): exit status of the first INT/HUP/TERM
+# received (130/129/143; empty = none), and the private output file of the
+# running stop-report child (removed on exit).
+STOP_SIGNAL_STATUS=""
+STOP_REPORT_OUT=""
 # --- Subagent model refresh helper (menu option p) ---
 # Same resolution order as the task report helper above.
 if [[ -n "${COPILOT_MODEL_REFRESH_HELPER:-}" ]]; then
@@ -226,6 +231,9 @@ cleanup() {
   registry_unlock
   if [[ -n "${FILTERED_FILE:-}" ]] && [[ -f "$FILTERED_FILE" ]]; then
     rm -f "$FILTERED_FILE"
+  fi
+  if [[ -n "${STOP_REPORT_OUT:-}" ]]; then
+    rm -f "$STOP_REPORT_OUT"
   fi
 }
 trap cleanup EXIT
@@ -476,10 +484,9 @@ start_run_report() {
 }
 
 # Finalize this launch's run record exactly once (state, exact session link,
-# OTEL usage, frozen estimated cost). Called right after the task ingest (so
-# the official pricing cache is as fresh as the ingest left it, and before a
-# possible session delete), and again as a no-op safety net after the stop
-# flow. Never fatal.
+# OTEL usage, frozen estimated cost). Called right after the task ingest
+# and before a possible session delete, or on its own if no session was
+# identified. Never fatal.
 finalize_run_report() {
   [[ "$RUN_REPORT_PENDING" == "true" ]] || return 0
   RUN_REPORT_PENDING=false
@@ -518,7 +525,7 @@ show_session_report() {
 # --- Session name resolution ---
 # Priority: saved name > workspace.yaml name/summary > first user message > dir name
 get_session_name() {
-  local session_dir="$1"
+  local session_dir="$1" mode="${2:-full}"
   local yaml="$session_dir/workspace.yaml"
   local events="$session_dir/events.jsonl"
 
@@ -535,6 +542,9 @@ get_session_name() {
       echo "$summary"; return
     fi
   fi
+
+  # The stop prompt must not wait for the events log when there is no title.
+  [[ "$mode" == "metadata-only" ]] && return 0
 
   # Try first user message from events
   if [[ -f "$events" ]]; then
@@ -744,61 +754,79 @@ refresh_session_names() {
   fi
 }
 
-# --- Detect which session copilot just used ---
-detect_new_session() {
-  local before_file="$1"
-
-  # Check for newly created session dirs
-  for dir in "$SESSION_STATE_DIR"/*/; do
-    [[ -d "$dir" ]] || continue
-    local id
-    id=$(basename "$dir")
-    if ! grep -q "^${id}$" "$before_file" 2>/dev/null; then
-      local yaml="$dir/workspace.yaml"
-      if [[ -f "$yaml" ]]; then
-        local cwd
-        cwd=$(grep '^cwd:' "$yaml" 2>/dev/null | sed 's/^cwd: *//' || true)
-        if [[ "$cwd" == "$PWD" ]]; then
-          echo "$id"; return
-        fi
-      fi
-    fi
+# Snapshot all visible entries before launch, including non-directories.
+# Bash's %q keeps each name on one line without ever evaluating it. A name
+# with unusual characters still participates in ambiguity detection.
+snapshot_session_entries() {
+  local entry
+  if [[ ! -d "$SESSION_STATE_DIR" ]]; then
+    [[ ! -e "$SESSION_STATE_DIR" && ! -L "$SESSION_STATE_DIR" ]]
+    return
+  fi
+  [[ -r "$SESSION_STATE_DIR" && -x "$SESSION_STATE_DIR" ]] || return 1
+  for entry in "$SESSION_STATE_DIR"/*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    printf '%q\n' "${entry##*/}" || return 1
   done
-}
-
-# --- Strictly detect the session a brand-new `copilot` run created ---
-# Used ONLY to decide context-metrics enrollment (the keep/rename/delete
-# flow keeps using detect_new_session above, unchanged). Never guesses:
-#   prints the id and returns 0 only if exactly ONE session directory
-#     appeared during the run and its workspace.yaml cwd is $PWD;
-#   returns 1 (no output) if no new session directory appeared;
-#   returns 2 (no output) if the result is ambiguous (several new
-#     directories, e.g. a concurrent Copilot session, or a cwd mismatch).
-detect_enrollable_new_session() {
-  local before_file="$1"
-  local found="" count=0 dir id
-  for dir in "$SESSION_STATE_DIR"/*/; do
-    [[ -d "$dir" ]] || continue
-    id=$(basename "$dir")
-    if ! grep -qxF -- "$id" "$before_file" 2>/dev/null; then
-      count=$((count + 1))
-      found="$id"
-    fi
-  done
-  [[ $count -eq 0 ]] && return 1
-  [[ $count -gt 1 ]] && return 2
-  local cwd
-  cwd=$(grep '^cwd:' "$SESSION_STATE_DIR/$found/workspace.yaml" 2>/dev/null | sed 's/^cwd: *//' || true)
-  [[ "$cwd" == "$PWD" ]] || return 2
-  echo "$found"
   return 0
 }
 
+# Fill run_copilot's new_session_dirs in glob order. Compare all entries
+# in one pass and return array indexes so escaped names need no decoding.
+# The read-only scan ignores the stop flow's signals, so a Ctrl-C or
+# hangup right after `copilot` exits can't make it fail.
+scan_new_session_dirs() {
+  local before_entries="$1" indexes i dir
+  local -a dirs=("$SESSION_STATE_DIR"/*/)
+  indexes=$(
+    trap '' INT QUIT HUP TERM
+    {
+      printf '%s\n\n' "$before_entries" || return 1
+      for (( i=0; i<${#dirs[@]}; i++ )); do
+        [[ -d "${dirs[i]}" ]] || continue
+        dir="${dirs[i]%/}"
+        printf '%s\t%q\n' "$i" "${dir##*/}" || return 1
+      done
+    } | LC_ALL=C awk -F '\t' '
+        $0 == "" { after = 1; next }
+        !after { before[":" $0] = 1; next }
+        !((":" $2) in before) { print $1 }
+      '
+  ) || return 1
+  [[ -n "$indexes" ]] || return 0
+  while IFS= read -r i; do
+    new_session_dirs+=("${dirs[i]}")
+  done <<< "$indexes"
+  return 0
+}
+
+# The stop flow takes the first new directory in this cwd, even when
+# other new directories appeared. Only read workspace metadata, not events.
+detect_new_session() {
+  local dir id yaml line cwd
+  for dir in "$@"; do
+    yaml="${dir}workspace.yaml"
+    [[ -f "$yaml" ]] || continue
+    cwd=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" == cwd:* ]] || continue
+      line="${line#cwd:}"
+      cwd+="${line#"${line%%[! ]*}"}"$'\n'
+    done 2>/dev/null < "$yaml" || continue
+    # Match the old grep/sed result after command substitution stripped
+    # trailing newlines, including any empty cwd fields at the end.
+    if [[ "${cwd%"${cwd##*[!$'\n']}"}" == "$PWD" ]]; then
+      id="${dir%/}"
+      printf '%s\n' "${id##*/}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # --- Warn that a brand-new run's session was not enrolled for metrics ---
-# Shared by the stop flow (ambiguous mode) and run_copilot (when no session
-# could be attributed to the keep/rename/delete flow at all, e.g. the only
-# new session directory's workspace cwd differs from $PWD). Never invokes
-# the helper, never creates a sidecar.
+# Shared by the stop flow and runs with no matching directory to prompt for.
+# Never invokes the helper, never creates a sidecar.
 warn_context_not_enrolled() {
   echo -e "${YELLOW}Warning: could not unambiguously identify the new session created by this run (e.g. another Copilot session started concurrently, or its workspace directory differs from the current directory) — context metrics were not recorded for it.${RESET}" >&2
 }
@@ -808,8 +836,7 @@ warn_context_not_enrolled() {
 # Modes:
 #   enroll    - brand-new session created by this copilot-s run, detected
 #               unambiguously: create its sidecar, then show metrics.
-#   ambiguous - brand-new run whose session could not be identified with
-#               certainty: warn, record nothing.
+#   ambiguous - warn, record nothing; the stop flow can still have a match.
 #   update    - anything else (resume): refresh + show ONLY if the session
 #               already has a sidecar; legacy sessions are left untouched
 #               (no helper process, no events scan, no output).
@@ -1235,46 +1262,238 @@ change_session_list_directory() {
   fi
 }
 
-# --- Post-session: keep/delete then rename ---
+# --- Post-session: collect the choice, finish reports, then apply it ---
+# HUP and TERM are recorded from just before `copilot` starts, and INT from
+# when it exits, until the exit choice is applied: each only records its
+# exit status (130/129/143, first one wins). The stop reports then still run
+# to completion, no keep/rename/delete choice is applied, and the launcher
+# exits with that status. After a hangup the terminal is gone, so all
+# further output is discarded: a failed write would otherwise abort the
+# script under `set -e`.
+stop_flow_on_signal() {
+  [[ -n "$STOP_SIGNAL_STATUS" ]] || STOP_SIGNAL_STATUS="$1"
+  if [[ "$1" == "129" ]]; then
+    exec >/dev/null 2>&1
+  fi
+  return 0
+}
+
+stop_flow_trap_signals() {
+  trap 'stop_flow_on_signal 130' INT
+  trap 'stop_flow_on_signal 129' HUP
+  trap 'stop_flow_on_signal 143' TERM
+}
+
+# Leave the stop flow. Signals are ignored first, so from here on the
+# choice is applied without interruption (no half-done registry update or
+# delete); a signal recorded before that exits with its status instead,
+# applying nothing.
+#   $1 = optional message to print when exiting on a signal
+stop_flow_end() {
+  trap '' INT QUIT HUP TERM
+  if [[ -n "$STOP_SIGNAL_STATUS" ]]; then
+    [[ -z "${1:-}" ]] || echo -e "${YELLOW}${1}${RESET}" >&2
+    exit "$STOP_SIGNAL_STATUS"
+  fi
+  return 0
+}
+
+# Read one stop-prompt line from the terminal; skipped once a signal was
+# recorded. Bash 3.2 can retry a terminal read after running a trap, so the
+# traps also close the read's scoped fd, so a retry can't wait for a key.
+post_session_prompt_read() {
+  local varname="$1"
+  [[ -z "$STOP_SIGNAL_STATUS" ]] || return 0
+  {
+    trap 'stop_flow_on_signal 130; exec 8<&-' INT
+    trap 'stop_flow_on_signal 129; exec 8<&-' HUP
+    trap 'stop_flow_on_signal 143; exec 8<&-' TERM
+    if [[ -z "$STOP_SIGNAL_STATUS" ]]; then
+      # shellcheck disable=SC2229
+      IFS= read -r -u 8 "$varname" || true
+    fi
+    stop_flow_trap_signals
+  } 2>/dev/null 8</dev/tty || true
+  # Leaving the block restored stderr to the (possibly hung-up) terminal.
+  if [[ "$STOP_SIGNAL_STATUS" == "129" ]]; then
+    exec >/dev/null 2>&1
+  fi
+  return 0
+}
+
+# Before the stop prompt, run context enrollment's cheap cwd/creation-time
+# verification (`context-check`: no events scan, nothing written), so its
+# warning is shown before a possible Delete. Returns 1 only if the helper
+# refuses (exit 3, its warning is printed); any other outcome (e.g. an
+# older helper without the command) leaves the decision to the later
+# `context-update --enroll`, which repeats the same checks.
+context_enroll_precheck() {
+  local session_id="${1:-}" started_epoch="${2:-}"
+  if [[ ! -f "$TASK_REPORT_HELPER" ]] || ! command -v python3 >/dev/null 2>&1; then
+    return 0
+  fi
+  local -a extra=(--expect-cwd "$PWD")
+  [[ -n "$started_epoch" ]] && extra+=(--started-after "$started_epoch")
+  local out="" rc=0
+  out=$(python3 "$TASK_REPORT_HELPER" context-check \
+      --session-id "$session_id" \
+      --session-dir "$SESSION_STATE_DIR/$session_id" \
+      "${extra[@]}" 2>&1) || rc=$?
+  if [[ $rc -eq 3 ]]; then
+    [[ -z "$out" ]] || echo -e "${YELLOW}${out}${RESET}" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Run the stop-time reporters in their required order — task ingest (only
+# while the session directory exists), run-report finish, then context
+# metrics — in one child process that ignores INT, QUIT, HUP and TERM, and
+# wait for it. Signals therefore can't kill a helper mid-write, and the
+# launcher neither applies a choice nor exits while one is still running.
+# The child exits 0 only after running every step; any other status means
+# it was killed (e.g. by a signal before it could ignore it, or SIGKILL),
+# so it is run once more — each step is safe to repeat (incremental ingest,
+# finish leaves a finalized record unchanged, context refresh). Output is
+# collected in a private file and shown once done (it goes straight to the
+# terminal if no file can be made).
+#   $1 = session id ("" = finish the run report only), $2 = task id,
+#   $3 = context metrics mode, $4 = launch epoch
+# Returns 1 (after a warning) if the reports could not be completed.
+run_stop_reports() {
+  local session_id="${1:-}" task_id="${2:-}" metrics_mode="${3:-update}" started_epoch="${4:-}"
+  local out_file="" pid rc final_rc attempt notified=false
+  out_file=$(mktemp "${TMPDIR:-/tmp}/copilot-s-stop.XXXXXX" 2>/dev/null) || out_file=""
+  STOP_REPORT_OUT="$out_file"
+  # shellcheck disable=SC2034  # loop counter only
+  for attempt in 1 2; do
+    (
+      trap '' INT QUIT HUP TERM
+      exec 8<&- 9>&- </dev/null
+      if [[ -n "$out_file" ]]; then
+        exec >>"$out_file" 2>&1 || true
+      fi
+      if [[ -n "$session_id" && -d "$SESSION_STATE_DIR/$session_id" ]]; then
+        update_task_report "$session_id" "$task_id" || true
+      fi
+      finalize_run_report || true
+      if [[ -n "$session_id" && "$metrics_mode" != "ambiguous" && "$metrics_mode" != "unverified" \
+            && -d "$SESSION_STATE_DIR/$session_id" ]]; then
+        show_session_context_metrics "$session_id" "$metrics_mode" "$started_epoch" || true
+      fi
+      exit 0
+    ) &
+    pid=$!
+    # A trapped signal only ends `wait` early while the child keeps
+    # running; wait again until it has really exited.
+    while :; do
+      rc=0
+      wait "$pid" 2>/dev/null || rc=$?
+      if [[ $rc -gt 128 ]] && kill -0 "$pid" 2>/dev/null; then
+        if [[ -n "$STOP_SIGNAL_STATUS" && "$notified" == "false" ]]; then
+          notified=true
+          echo -e "${YELLOW}Interrupted — still finishing session reports; the keep/rename/delete choice will not be applied.${RESET}" >&2
+        fi
+        continue
+      fi
+      break
+    done
+    # If that last wait was cut short just as the child exited, the child's
+    # own status may still be collectable (127 = already collected).
+    if [[ $rc -gt 128 ]]; then
+      final_rc=0
+      wait "$pid" 2>/dev/null || final_rc=$?
+      [[ $final_rc -eq 127 ]] || rc=$final_rc
+    fi
+    [[ $rc -ne 0 ]] || break
+  done
+  if [[ -n "$out_file" ]]; then
+    cat "$out_file" 2>/dev/null || true
+    rm -f "$out_file"
+  fi
+  STOP_REPORT_OUT=""
+  if [[ $rc -ne 0 ]]; then
+    echo -e "${YELLOW}Warning: session reports did not complete (exit $rc).${RESET}" >&2
+    return 1
+  fi
+  # The child finalized the run report (or found nothing pending).
+  RUN_REPORT_PENDING=false
+  return 0
+}
+
 post_session() {
   local session_id="${1:-}"
   local task_id="${2:-}"
   local metrics_mode="${3:-update}"
   local started_epoch="${4:-}"
-  [[ -z "$session_id" ]] && return 0
-
   local session_dir="$SESSION_STATE_DIR/$session_id"
-  [[ -d "$session_dir" ]] || return 0
-
-  # Update the task usage report FIRST, while events.jsonl still exists on
-  # disk — this must run regardless of whether the user then keeps, renames,
-  # or deletes the session below, and must never abort this script.
-  update_task_report "$session_id" "$task_id"
-  # Finalize this launch's session report (no-op if none is pending) while
-  # the session's files still exist and right after the task ingest.
-  finalize_run_report
-
-  local created_at cwd
-  created_at=$(grep '^created_at:' "$session_dir/workspace.yaml" 2>/dev/null | sed 's/^created_at: *//' || true)
-  cwd=$(grep '^cwd:' "$session_dir/workspace.yaml" 2>/dev/null | sed 's/^cwd: *//' || true)
-
-  # Prefer user's previously saved name
-  local display_name=""
-  if [[ -f "$SESSIONS_FILE" ]]; then
-    display_name=$(grep "^${session_id}|" "$SESSIONS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2 || true)
-  fi
-  if [[ -z "$display_name" || "$display_name" == "unnamed" ]]; then
-    display_name=$(get_session_name "$session_dir")
+  if [[ -z "$session_id" || "$session_id" == */* || "$session_id" == . || "$session_id" == .. || ! -d "$session_dir" ]]; then
+    if [[ "$RUN_REPORT_PENDING" == "true" ]]; then
+      run_stop_reports "" "" "" "" || true
+    fi
+    stop_flow_end
+    return 0
   fi
 
-  echo ""
-  echo -e "${BOLD}Session:${RESET} ${display_name}  ${DIM}[${session_id:0:8}…]${RESET}"
-  # Context metrics (enrolled copilot-s sessions only) are shown before the
-  # keep/rename/delete choice; a later delete removes them with the session.
-  show_session_context_metrics "$session_id" "$metrics_mode" "$started_epoch"
-  echo -ne "  ${GREEN}k)${RESET} Keep  ${YELLOW}r)${RESET} Rename  ${RED}d)${RESET} Delete  ${DIM}[K/r/d]:${RESET} "
-  local action=""
-  prompt_read action
+  local action="" new_name="" display_name=""
+  if [[ -z "$STOP_SIGNAL_STATUS" ]]; then
+    # Prefer the saved or workspace title, without opening events.jsonl.
+    if [[ -f "$SESSIONS_FILE" ]]; then
+      display_name=$(COPILOT_S_LOOKUP_ID="$session_id" awk -F '|' '
+        (":" $1) == (":" ENVIRON["COPILOT_S_LOOKUP_ID"]) { print $2; exit }
+      ' "$SESSIONS_FILE" 2>/dev/null || true)
+    fi
+    if [[ -z "$display_name" || "$display_name" == "unnamed" ]]; then
+      display_name=$(get_session_name "$session_dir" metadata-only) || display_name=""
+    fi
+
+    echo ""
+    echo -e "${BOLD}Session:${RESET} ${display_name:-unnamed}  ${DIM}[${session_id:0:8}…]${RESET}"
+    # Warn before the choice: the session offered here may not be the one
+    # this run created (e.g. a concurrent one), so it must not be deleted
+    # without notice.
+    if [[ "$metrics_mode" == "ambiguous" ]]; then
+      warn_context_not_enrolled
+    elif [[ "$metrics_mode" == "enroll" ]] && ! context_enroll_precheck "$session_id" "$started_epoch"; then
+      # Already warned; don't repeat the check (and warning) after the choice.
+      metrics_mode="unverified"
+    fi
+    echo -ne "  ${GREEN}k)${RESET} Keep  ${YELLOW}r)${RESET} Rename  ${RED}d)${RESET} Delete  ${DIM}[K/r/d]:${RESET} "
+    post_session_prompt_read action
+    if [[ -z "$STOP_SIGNAL_STATUS" && "$action" == [rR] ]]; then
+      echo -ne "${YELLOW}New name: ${RESET}"
+      post_session_prompt_read new_name
+      new_name="${new_name//|/ }"
+      new_name="${new_name#"${new_name%%[![:space:]]*}"}"
+      new_name="${new_name%"${new_name##*[![:space:]]}"}"
+    fi
+  elif [[ "$metrics_mode" == "ambiguous" ]]; then
+    warn_context_not_enrolled
+  fi
+
+  echo -e "  ${DIM}Finishing session reports…${RESET}"
+  # Ingest, then finish, then context metrics, all before the choice (in
+  # particular Delete) is applied, while the session still exists.
+  local reports_ok=true
+  run_stop_reports "$session_id" "$task_id" "$metrics_mode" "$started_epoch" || reports_ok=false
+  stop_flow_end "Interrupted — no keep/rename/delete choice was applied; the session was left as it is."
+  if [[ "$reports_ok" == "false" ]]; then
+    echo -e "${YELLOW}No keep/rename/delete choice was applied; the session was left as it is.${RESET}" >&2
+    return 0
+  fi
+  if [[ ! -d "$session_dir" ]]; then
+    echo -e "${YELLOW}Session directory is no longer available; no action applied.${RESET}" >&2
+    return 0
+  fi
+
+  local created_at="" cwd=""
+  if [[ "$action" != [dD] ]]; then
+    created_at=$(grep '^created_at:' "$session_dir/workspace.yaml" 2>/dev/null | sed 's/^created_at: *//' || true)
+    cwd=$(grep '^cwd:' "$session_dir/workspace.yaml" 2>/dev/null | sed 's/^cwd: *//' || true)
+    if [[ -z "$new_name" && -z "$display_name" ]]; then
+      display_name=$(get_session_name "$session_dir")
+    fi
+  fi
 
   case "${action:-}" in
     d|D)
@@ -1300,12 +1519,6 @@ post_session() {
       echo -e "${RED}Session deleted.${RESET}"
       ;;
     r|R)
-      echo -ne "${YELLOW}New name: ${RESET}"
-      local new_name=""
-      prompt_read new_name
-      new_name="${new_name//|/ }"
-      new_name="${new_name#"${new_name%%[![:space:]]*}"}"
-      new_name="${new_name%"${new_name##*[![:space:]]}"}"
       if [[ -n "$new_name" ]]; then
         display_name="$new_name"
       fi
@@ -1459,12 +1672,9 @@ run_copilot() {
   local task_id
   task_id=$(resolve_task_id "$session_id")
 
-  # Snapshot existing session dirs
-  local before_file
-  before_file=$(mktemp)
-  if [[ -d "$SESSION_STATE_DIR" ]]; then
-    ls "$SESSION_STATE_DIR" > "$before_file" 2>/dev/null || true
-  fi
+  # The stop flow prefers a matching new directory even on a menu resume.
+  local before_entries="" snapshot_ok=true
+  before_entries=$(snapshot_session_entries) || snapshot_ok=false
 
   # Launch time, used to sanity-check that a detected brand-new session was
   # really created by this run before enrolling it for context metrics.
@@ -1472,63 +1682,78 @@ run_copilot() {
   started_epoch=$(date +%s)
 
   echo -e "${CYAN}Starting copilot...${RESET}\n"
+  # A closed terminal (HUP) or TERM while `copilot` runs no longer kills the
+  # launcher once `copilot` has exited: its stop reports still run (see
+  # stop_flow_on_signal). `copilot` itself gets default signal handling.
+  # INT is left alone here: Ctrl-C belongs to `copilot` while it runs.
+  trap 'stop_flow_on_signal 129' HUP
+  trap 'stop_flow_on_signal 143' TERM
   local copilot_rc=0
-  if [[ -n "$session_id" ]]; then
+  if [[ -n "$STOP_SIGNAL_STATUS" ]]; then
+    copilot_rc="$STOP_SIGNAL_STATUS"
+  elif [[ -n "$session_id" ]]; then
     copilot --resume="$session_id" "${copilot_args[@]}" || copilot_rc=$?
   else
     copilot "${copilot_args[@]}" || copilot_rc=$?
   fi
+  # From here until the exit choice is applied, INT is recorded too.
+  stop_flow_trap_signals
   REPORT_EXIT_CODE="$copilot_rc"
   REPORT_LAUNCHED_EPOCH="$started_epoch"
-  REPORT_ENDED_EPOCH="$(date +%s)"
+  REPORT_ENDED_EPOCH=$(date +%s 2>/dev/null) || REPORT_ENDED_EPOCH=""
 
   flush_stdin
 
-  # Figure out which session was used
-  local detected_id
-  detected_id=$(detect_new_session "$before_file") || true
-
-  # Strict detection remains the authority for context-metrics enrollment.
-  # Naming is handled by Copilot itself at launch, without guessing an ID.
-  local enroll_id="" enroll_rc=0
-  if [[ -z "$session_id" ]]; then
-    enroll_id=$(detect_enrollable_new_session "$before_file") || enroll_rc=$?
+  local -a new_session_dirs=()
+  local detected_id="" enroll_rc=2 scan_ok=false attempt
+  if [[ "$snapshot_ok" == "true" ]]; then
+    # The scan ignores signals itself; also retry (it is read-only) if one
+    # arrived before it could, so a new session is never missed for that.
+    # shellcheck disable=SC2034  # loop counter only
+    for attempt in 1 2 3; do
+      new_session_dirs=()
+      if scan_new_session_dirs "$before_entries"; then
+        scan_ok=true
+        break
+      fi
+      [[ -n "$STOP_SIGNAL_STATUS" ]] || break
+    done
+  fi
+  if [[ "$scan_ok" == "true" ]]; then
+    if [[ ${#new_session_dirs[@]} -eq 0 ]]; then
+      enroll_rc=1
+    else
+      local detect_rc
+      # shellcheck disable=SC2034  # loop counter only
+      for attempt in 1 2 3; do
+        detect_rc=0
+        detected_id=$(trap '' INT QUIT HUP TERM; detect_new_session "${new_session_dirs[@]}") || detect_rc=$?
+        # 1 = no match; anything else non-zero means it was interrupted.
+        [[ $detect_rc -gt 1 && -n "$STOP_SIGNAL_STATUS" ]] || break
+      done
+      # Strict enrollment/report candidate: exactly one new directory total,
+      # not merely one of several new directories matching this cwd.
+      if [[ ${#new_session_dirs[@]} -eq 1 && -n "$detected_id" ]]; then
+        enroll_rc=0
+      fi
+    fi
   fi
 
-  # Context-metrics enrollment is decided independently and conservatively:
-  # only a brand-new run ("n"/no sessions) whose single new session
-  # directory is unambiguous gets enrolled; resumes only refresh sessions
-  # that are already enrolled.
-  local metrics_mode="update"
+  local final_id="${detected_id:-$session_id}" metrics_mode="update"
   if [[ -z "$session_id" ]]; then
-    if [[ $enroll_rc -eq 0 && -n "$enroll_id" && "$enroll_id" == "${detected_id:-}" ]]; then
+    if [[ $enroll_rc -eq 0 ]]; then
       metrics_mode="enroll"
+      # Never link the run report from the permissive stop-flow match.
+      # The helper cross-checks this candidate against the launch's OTEL.
+      REPORT_SESSION_ID="$detected_id"
     elif [[ $enroll_rc -ne 1 ]]; then
       metrics_mode="ambiguous"
     fi
   fi
-  rm -f "$before_file"
-
-  # Session report link: the resumed id (helper side), or ONLY the strictly
-  # detected single new session directory — never the looser detection
-  # above. The helper cross-checks it against OTEL evidence and records
-  # "unknown" on any ambiguity.
-  if [[ -z "$session_id" && $enroll_rc -eq 0 && -n "$enroll_id" ]]; then
-    REPORT_SESSION_ID="$enroll_id"
-  fi
-
-  local final_id="${detected_id:-$session_id}"
-  # detect_new_session only attributes a new directory whose cwd is $PWD, so
-  # a new session with a mismatched (or missing) workspace cwd leaves no id
-  # for the stop flow, and post_session would return before it could warn.
-  # Surface the non-enrollment here instead; still no helper call/sidecar.
   if [[ -z "$final_id" && "$metrics_mode" == "ambiguous" ]]; then
     warn_context_not_enrolled
   fi
-  post_session "${final_id:-}" "$task_id" "$metrics_mode" "$started_epoch"
-  # Safety net: finalize the run report even when the stop flow had no
-  # session to show (no-op if post_session already finalized it).
-  finalize_run_report
+  post_session "$final_id" "$task_id" "$metrics_mode" "$started_epoch"
   exit 0
 }
 

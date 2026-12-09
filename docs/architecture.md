@@ -85,13 +85,15 @@ replace or fork `copilot`; it manages metadata *around* invocations of it:
   the task usage reporter possible — see below.
 - **Per-launch session reports** — each launch also gets a random run id
   and a run record from `bin/copilot-session-report.py` (`start` before
-  launch, `finish` after the task ingest and before the keep/rename/delete
-  prompt). The record links the launch to its session only on exact
-  evidence (resumed id or the strict single-new-directory detection,
-  cross-checked with the launch's own OTEL conversation ids) and prices that session's chat spans from the launch's
-  own OTEL file once, with the task reporter's cache-only official pricing
-  functions (imported, bytecode writing disabled). `--usage-output-file`
-  is added into the run's private folder unless the caller passed one.
+  launch, `finish` after the task ingest and before applying the exit
+  choice; if no session is identified, it still finalizes). The record
+  links the launch to its session only on exact evidence (resumed id or
+  the strict single-new-directory detection, cross-checked with the
+  launch's own OTEL conversation ids), not the looser stop-flow match.
+  It prices that session's chat spans from the launch's own OTEL file once,
+  with the task reporter's cache-only official pricing functions (imported, bytecode writing
+  disabled). `--usage-output-file` is added into the run's private
+  folder unless the caller passed one.
 - **Supported run records** — new records are always mode `normal`
   (schema v1, unchanged lifecycle). A record of any other mode is
   unsupported and never changed: `launch`, `finish` and `mark-outcome`
@@ -104,18 +106,41 @@ replace or fork `copilot`; it manages metadata *around* invocations of it:
   branch, and finally prompting the user (with input validation and
   retry) for a brand-new session with no detectable ID — accepting either
   a `KEY-123`-style ID or a free-form task name.
-- **Exit hooks** — after `copilot` exits, before the keep/rename/delete
-  prompt (and before any session directory is deleted in the bulk-delete
-  flow), it calls `copilot-task-report.py ingest` non-fatally: a failure
-  here is reported as a warning and never blocks the keep/rename/delete
-  flow.
+- **Exit hooks** — after `copilot` exits, a batched snapshot comparison
+  finds new directories. The stop flow uses the first new directory whose
+  workspace cwd matches the current directory, or falls back to the
+  menu-selected resume id. This applies even when Copilot exits with an
+  error or caller-supplied selector flags are present. With a session to
+  stop, it prompts for keep/rename/delete (after any ambiguity warning or
+  `context-check` enrollment-verification warning) before running
+  `copilot-task-report.py ingest`, finalizing the run report, and
+  processing context metrics, in that order and before applying the
+  choice. These helpers run in one child process that ignores
+  SIGINT/SIGQUIT/SIGHUP/SIGTERM, with output buffered in a private temp
+  file; the launcher always waits for it. The child exits 0 only after
+  every step; otherwise (killed before it could ignore a signal, or
+  SIGKILL) it is run once more — each step is repeat-safe — and if it
+  still fails no choice is applied. SIGHUP/SIGTERM are recorded from just
+  before `copilot` starts and SIGINT from its exit until the choice is
+  applied: the prompt ends, the reports still complete, no choice is
+  applied, and the launcher exits with 130/129/143 (output discarded after
+  a hangup). The read-only directory scan and session detection ignore
+  these signals and are retried if interrupted. Applying the choice runs
+  with signals ignored, so it is never left half-done.
+  Ingest also precedes deletion in the bulk-delete flow. An ingest
+  failure is reported as a warning and is nonfatal.
 
 - **Context metrics (future sessions only)** — for a brand-new session it
-  can identify unambiguously (exactly one new session directory, matching
-  cwd, `created_at` present, parseable and not before launch), `copilot-s` calls
+  can identify unambiguously (exactly one new session directory in total,
+  matching cwd, `created_at` present, parseable and not before launch), `copilot-s` calls
   `copilot-task-report.py context-update --enroll` after `copilot` exits
-  and shows the result before the keep/rename/delete prompt; on later
-  resumes it refreshes only sessions that already have the sidecar
+  and shows the result after the exit choice and before applying it. Its
+  cwd/`created_at` checks are previewed before the prompt by the read-only
+  `context-check` (no events scan; exit 3 + the same warning on refusal,
+  in which case `context-update` is skipped).
+  Multiple new directories can still yield a stop prompt, but not an
+  enrollment; ambiguous attribution warns without writing a sidecar.
+  On later resumes it refreshes only sessions that already have the sidecar
   (`<session-dir>/copilot-s-context.json`: latest valid
   `session.compaction_start` `currentTokens`/`tokenLimit` snapshot (strict
   integers, `0 ≤ currentTokens ≤ 2^53`, `1 ≤ tokenLimit ≤ 2^53`; otherwise

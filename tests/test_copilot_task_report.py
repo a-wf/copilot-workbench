@@ -41,6 +41,7 @@ import time
 import ssl
 import urllib.error
 import unittest
+from pathlib import Path
 from unittest import mock
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -4532,11 +4533,12 @@ sys.exit(2)
 
     def _source_prefix(self):
         # Source the no-main copy of copilot-s, then replace the TTY-based
-        # prompt with stdin-based input so tests can drive interactive
+        # prompts with stdin-based input so tests can drive interactive
         # functions safely.
         return (
             'source "%s"\n'
-            'prompt_read() { local varname="$1"; read -r "$varname"; }\n' % self.sourced
+            'prompt_read() { local varname="$1"; read -r "$varname"; }\n'
+            'post_session_prompt_read() { prompt_read "$1"; }\n' % self.sourced
         )
 
     def test_bash_syntax_is_valid(self):
@@ -6227,11 +6229,14 @@ class TestContextMetricsSidecars(BaseTestCase):
         return rc, stdout.getvalue(), stderr.getvalue()
 
     def _run_context_update_cli(self, session_id, session_dir, *options):
+        return self._run_context_cli("context-update", session_id, session_dir, *options)
+
+    def _run_context_cli(self, command, session_id, session_dir, *options):
         old_argv = sys.argv
         stdout, stderr = io.StringIO(), io.StringIO()
         try:
             sys.argv = [
-                "copilot-task-report.py", "context-update",
+                "copilot-task-report.py", command,
                 "--session-id", session_id,
                 "--session-dir", session_dir,
                 *options,
@@ -6265,6 +6270,56 @@ class TestContextMetricsSidecars(BaseTestCase):
         finally:
             sys.argv = old_argv
         return rc, stdout.getvalue(), stderr.getvalue()
+
+    def test_context_check_previews_enrollment_without_events_or_writes(self):
+        cwd = "/tmp/context-metrics-work"
+        started_after = str(self.t0.timestamp())
+        current = iso(self.t0)
+        older = iso(self.t0 - timedelta(hours=1))
+        cases = (
+            ("ready", cwd, current, 0, ""),
+            ("wrong-cwd", "/tmp/different-work", current, 3, "cwd does not match"),
+            ("missing-date", cwd, None, 3, "no readable created_at"),
+            ("invalid-date", cwd, "not-a-date", 3, "no readable created_at"),
+            ("stale", cwd, older, 3, "predates"),
+            ("existing-sidecar", "/tmp/different-work", older, 0, ""),
+        )
+
+        def snapshot():
+            return {
+                str(path.relative_to(self.tmp)): None if path.is_dir() else path.read_bytes()
+                for path in Path(self.tmp).rglob("*")
+            }
+
+        for sid, actual_cwd, created, expected_rc, warning in cases:
+            with self.subTest(session_id=sid):
+                directory = self._make_session(sid, cwd=actual_cwd, created_at=created)
+                if created is None:
+                    Path(directory, "workspace.yaml").write_text(f"cwd: {actual_cwd}\n", encoding="utf-8")
+                self._write_events(directory, [self._event("session.compaction_complete", {"success": True})])
+                if sid == "existing-sidecar":
+                    Path(self.mod.context_sidecar_path(directory)).write_text(
+                        json.dumps(self.mod._context_new_sidecar(sid)), encoding="utf-8",
+                    )
+                before = snapshot()
+                options = ("--expect-cwd", cwd, "--started-after", started_after)
+                with mock.patch.object(self.mod, "context_scan_events", side_effect=AssertionError(
+                    "read-only context-check scanned events"
+                )) as scan, mock.patch.object(self.mod, "run_startup_migrations", side_effect=AssertionError(
+                    "read-only context-check invoked migrations"
+                )) as migrate:
+                    rc, out, err = self._run_context_cli("context-check", sid, directory, *options)
+                    self.assertEqual(rc, expected_rc, err)
+                    self.assertEqual(out, "")
+                    if warning:
+                        self.assertIn(warning, err)
+                        self.assertEqual(self._run_context_update_cli(sid, directory, "--enroll", *options),
+                                         (rc, out, err))
+                    else:
+                        self.assertEqual(err, "")
+                    scan.assert_not_called()
+                    migrate.assert_not_called()
+                self.assertEqual(snapshot(), before)
 
     def test_cli_enrollment_requires_verifiable_created_at(self):
         cases = (

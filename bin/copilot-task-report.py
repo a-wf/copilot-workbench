@@ -7005,45 +7005,78 @@ def _context_created_epoch(session_dir):
     return created
 
 
+def _context_session_dir(args):
+    """Validate the shared context-update/context-check arguments. Returns
+    (session_dir, None) or (None, error message)."""
+    session_id = args.session_id
+    if not _context_valid_session_id(session_id):
+        return None, "Error: invalid session id for context metrics."
+    if args.started_after is not None and not math.isfinite(args.started_after):
+        return None, "Error: --started-after must be a finite epoch; context metrics not recorded."
+    session_dir = args.session_dir or os.path.join(SESSION_STATE_DIR, session_id)
+    if os.path.basename(os.path.normpath(session_dir)) != session_id or not os.path.isdir(session_dir):
+        return None, "Error: session directory does not match session id; context metrics not recorded."
+    return session_dir, None
+
+
+def _context_enroll_refusal(session_dir, expect_cwd, started_after):
+    """The warning refusing to enroll a brand-new session (cwd / creation
+    time checks), or None if it may be enrolled. Reads workspace.yaml only."""
+    if expect_cwd is not None:
+        cwd = _read_workspace_field(session_dir, "cwd")
+        if cwd != expect_cwd:
+            return ("Warning: new session's recorded cwd does not match the launch directory; "
+                    "context metrics not recorded for this session.")
+    if started_after is not None:
+        # When a launch time is supplied, a session whose creation time
+        # cannot be verified is never enrolled (it might be an old one).
+        created = _context_created_epoch(session_dir)
+        if created is None:
+            return ("Warning: detected session has no readable created_at in workspace.yaml, so it "
+                    "cannot be verified as created by this copilot launch; context metrics not "
+                    "recorded for this session.")
+        if created < started_after - CONTEXT_ENROLL_SKEW_SECONDS:
+            return ("Warning: detected session predates this copilot launch; context metrics not "
+                    "recorded for this session.")
+    return None
+
+
+def cmd_context_check(args):
+    """Read-only preview of `context-update --enroll`'s verification: exit 3
+    with the same warning if it would refuse to enroll the session, else 0.
+    Never scans the events log and never writes anything."""
+    session_dir, problem = _context_session_dir(args)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 1
+    sidecar, error = load_context_sidecar(session_dir, args.session_id)
+    if sidecar is not None or error is not None:
+        return 0  # already enrolled: context-update refreshes it unchecked
+    refusal = _context_enroll_refusal(session_dir, args.expect_cwd, args.started_after)
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 3
+    return 0
+
+
 def cmd_context_update(args):
     """Enroll (with --enroll) or refresh an already-enrolled session's
     context-metrics sidecar, then print a one-line summary. Without
     --enroll, a session that has no sidecar is left completely untouched."""
     session_id = args.session_id
-    if not _context_valid_session_id(session_id):
-        print("Error: invalid session id for context metrics.", file=sys.stderr)
-        return 1
-    if args.started_after is not None and not math.isfinite(args.started_after):
-        print("Error: --started-after must be a finite epoch; context metrics not recorded.", file=sys.stderr)
-        return 1
-    session_dir = args.session_dir or os.path.join(SESSION_STATE_DIR, session_id)
-    if os.path.basename(os.path.normpath(session_dir)) != session_id or not os.path.isdir(session_dir):
-        print("Error: session directory does not match session id; context metrics not recorded.", file=sys.stderr)
+    session_dir, problem = _context_session_dir(args)
+    if problem:
+        print(problem, file=sys.stderr)
         return 1
 
     sidecar, error = load_context_sidecar(session_dir, session_id)
     if sidecar is None and error is None:
         if not args.enroll:
             return 0  # not enrolled: never create, never scan
-        if args.expect_cwd is not None:
-            cwd = _read_workspace_field(session_dir, "cwd")
-            if cwd != args.expect_cwd:
-                print("Warning: new session's recorded cwd does not match the launch directory; "
-                      "context metrics not recorded for this session.", file=sys.stderr)
-                return 3
-        if args.started_after is not None:
-            # When a launch time is supplied, a session whose creation time
-            # cannot be verified is never enrolled (it might be an old one).
-            created = _context_created_epoch(session_dir)
-            if created is None:
-                print("Warning: detected session has no readable created_at in workspace.yaml, so it "
-                      "cannot be verified as created by this copilot launch; context metrics not "
-                      "recorded for this session.", file=sys.stderr)
-                return 3
-            if created < args.started_after - CONTEXT_ENROLL_SKEW_SECONDS:
-                print("Warning: detected session predates this copilot launch; context metrics not "
-                      "recorded for this session.", file=sys.stderr)
-                return 3
+        refusal = _context_enroll_refusal(session_dir, args.expect_cwd, args.started_after)
+        if refusal:
+            print(refusal, file=sys.stderr)
+            return 3
         sidecar = _context_new_sidecar(session_id)
     elif sidecar is None:
         # The sidecar name is only ever written by this command, so its
@@ -7366,6 +7399,20 @@ def main():
                               help="With --enroll: refuse if workspace.yaml created_at predates this "
                                    "finite epoch, or is missing/unparseable")
     p_ctx_update.set_defaults(func=cmd_context_update, skip_migrations=True)
+
+    p_ctx_check = sub.add_parser(
+        "context-check",
+        help="Read-only: exit 3 with the same warning if `context-update --enroll` with these options "
+             "would refuse to enroll the session (cwd/created_at checks), else 0. Never reads events "
+             "logs or writes anything")
+    p_ctx_check.add_argument("--session-id", required=True)
+    p_ctx_check.add_argument("--session-dir", default="", help="Override session directory path")
+    p_ctx_check.add_argument("--expect-cwd", default=None,
+                             help="Refuse unless workspace.yaml cwd equals this path")
+    p_ctx_check.add_argument("--started-after", type=float, default=None, metavar="EPOCH",
+                             help="Refuse if workspace.yaml created_at predates this finite epoch, or "
+                                  "is missing/unparseable")
+    p_ctx_check.set_defaults(func=cmd_context_check, skip_migrations=True)
 
     p_ctx_list = sub.add_parser(
         "context-list",

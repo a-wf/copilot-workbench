@@ -244,7 +244,17 @@ copilot-s --session-report ID  # read-only per-launch report for a session (neve
 
 From the session list you can resume, rename, or delete sessions
 (single/range/multi-select). On exiting a `copilot` session you'll be
-prompted to keep, rename, or delete it.
+prompted to keep, rename, or delete it. The prompt appears right away; the
+session's reports (task usage ingest, run-report finish, context metrics)
+run in that order after you answer and before the choice is applied. They
+run in a child process that ignores Ctrl-C, terminal hangups and `SIGTERM`,
+and `copilot-s` always waits for it (if that child is killed anyway, it is
+run once more; if it still can't complete, no choice is applied). Ctrl-C
+at the prompt or while reports finish, closing the terminal (also while
+`copilot` runs), or `SIGTERM` still completes the reports but applies no
+choice (the session stays on disk) and exits with status 130/129/143. Once
+the choice is being applied, signals are ignored until it is done, so a
+delete or session-list update is never left half-finished.
 
 Local and all-directory lists hide sessions whose recorded working
 directory is `~/.copilot` or a subdirectory. The filter uses the plain
@@ -1216,8 +1226,8 @@ prints a `PROPOSAL` id so options can be selected.
 
 For sessions **created by `copilot-s` from this version on** (`n`, or the
 automatic new session), `copilot-s` shows two numbers when the session
-stops (before the keep/rename/delete prompt) and next to it in the session
-list:
+stops (after you answer the keep/rename/delete prompt, but before the
+choice is applied) and next to it in the session list:
 
 - **Context % last observed before compaction** — `currentTokens /
   tokenLimit` from the latest valid `session.compaction_start` event. It is
@@ -1230,11 +1240,20 @@ list:
 - **Successful compactions** — `session.compaction_complete` events with
   `success: true` only.
 
-Enrollment is conservative: a new session is enrolled only if exactly one
-new session directory (with this cwd, created after launch) appeared during
-the run; otherwise a warning is printed and nothing is recorded. A session
-whose `workspace.yaml` `created_at` is missing or unparseable cannot be
-verified as created after launch and is likewise not enrolled (warning).
+The stop prompt uses the first new session directory matching the current
+working directory, even if Copilot exited with an error or other new
+directories also appeared. If none matches, it falls back to the session
+selected in the `copilot-s` menu, if any.
+
+Enrollment is stricter: it requires exactly one new session directory in
+total, with a matching cwd and a verifiable `workspace.yaml` `created_at`
+that is not before launch. If no new directory appeared, enrollment is
+skipped silently. If new directories appeared but enrollment is ambiguous
+or cannot be verified, a warning is printed and nothing is recorded. The
+ambiguity warning, and the `cwd`/`created_at` verification warning (a quick
+read-only `copilot-task-report.py context-check` of `workspace.yaml`), are
+shown before the keep/rename/delete prompt, since the session offered there
+may then not be the one this run created.
 Existing, imported, or externally created sessions are never enrolled or
 scanned.
 Values are cached in `copilot-s-context.json` inside the session directory
