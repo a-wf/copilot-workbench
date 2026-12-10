@@ -3245,6 +3245,16 @@ class TestModelRefreshMenu(BaseHomeTestCase):
                     if not chunk:
                         break
                     output.extend(chunk)
+                    # Older routing scripts exercise the Enter branch. Answer
+                    # the newly introduced choice only when the test has not
+                    # explicitly specified its own response.
+                    choice = b"Model routing [Enter/r], advisory Fusion pools [w], cancel [q]:"
+                    found_choice = output.find(choice, cursor)
+                    if (found_choice >= 0 and
+                            (answered >= len(actions) or
+                             actions[answered][0].encode() != choice)):
+                        cursor = found_choice + len(choice)
+                        os.write(master, b"\n")
                     while answered < len(actions):
                         marker, response = actions[answered]
                         found = output.find(marker.encode(), cursor)
@@ -3286,6 +3296,79 @@ class TestModelRefreshMenu(BaseHomeTestCase):
     def _assert_no_launch_at_pause(self):
         self.assertFalse(os.path.exists(self.copilot_log), "p must never launch Copilot")
         return "\n"
+
+    def test_p_w_real_helper_previews_and_updates_only_selected_checkout_and_local(self):
+        home = Path(os.path.realpath(self.home))
+        checkout = home / "checkout"
+        (checkout / "bin").mkdir(parents=True)
+        (checkout / "config").mkdir()
+        project = checkout / "config" / "fusion-pools.json"
+        project.write_bytes((Path(REPO_ROOT) / "config" / "fusion-pools.json").read_bytes())
+        for marker in ("copilot-s", "copilot-model-refresh.py"):
+            (checkout / "bin" / marker).write_text("fixture\n")
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(checkout), "add", "bin/copilot-s",
+                        "bin/copilot-model-refresh.py"], check=True, capture_output=True)
+        copilot = home / "isolated-copilot"
+        state = copilot / "model-refresh"
+        state.mkdir(parents=True)
+        local = state / "fusion-pools.json"
+        local.write_bytes(project.read_bytes())
+        settings = copilot / "settings.json"
+        pins = state / "user-config.json"
+        settings.write_text('{"subagents":{"agents":{"coder":{"model":"native-pin"}}}}\n')
+        pins.write_text('{"pins":{"tester":{"model":"user-pin"}}}\n')
+        before = {p: p.read_bytes() for p in (project, local, settings, pins)}
+        doc = json.loads(project.read_text())
+        routes = list(doc["routes"])
+        choices = [(route, model) for route in routes
+                   for model in sorted(doc["routes"][route]["models"])]
+        number = choices.index(("coder", "gpt-6.1-sol")) + 1
+        env = self._env({
+            "COPILOT_HOME": str(copilot),
+            "COPILOT_MODEL_REFRESH_HELPER": os.path.join(REPO_ROOT, "bin", "copilot-model-refresh.py"),
+            "COPILOT_TASK_REPORT_HELPER": TASK_HELPER,
+            "COPILOT_MODEL_REFRESH_DOCS_FETCH": "0",
+            "COPILOT_MODEL_REFRESH_BENCHMARKS_FETCH": "0",
+        })
+        choice = "Model routing [Enter/r], advisory Fusion pools [w], cancel [q]:"
+        root_prompt = "Absolute toolkit checkout root (Enter cancels):"
+        select_prompt = "Select numbers separated by commas (Enter cancels):"
+        confirm = "Type 'yes' to update BOTH paths exactly as shown (anything else cancels):"
+
+        def verify_before_yes():
+            self.assertEqual({p: p.read_bytes() for p in before}, before)
+            return "yes\n"
+
+        status, out = self._scripted_tty(env, [
+            (self.EMPTY_PROMPT, "p\n"), (choice, "w\n"),
+            (root_prompt, str(checkout) + "\n"), (select_prompt, str(number) + "\n"),
+            (confirm, "YES\n"), (self.PAUSE, "\n"),
+            (self.EMPTY_PROMPT, "p\n"), (choice, "w\n"),
+            (root_prompt, str(checkout) + "\n"), (select_prompt, str(number) + "\n"),
+            (confirm, verify_before_yes), (self.PAUSE, self._assert_no_launch_at_pause),
+            (self.EMPTY_PROMPT, "q\n"),
+        ], timeout=30)
+        self.assertEqual(status, 0, out)
+        self.assertIn("not an enforced whitelist", out)
+        self.assertIn("remove coder / gpt-6.1-sol", out)
+        for p in (project, local):
+            self.assertIn("--- " + str(p), out)
+            self.assertNotIn("gpt-6.1-sol", json.loads(p.read_text())["routes"]["coder"]["models"])
+        self.assertEqual(settings.read_bytes(), before[settings])
+        self.assertEqual(pins.read_bytes(), before[pins])
+        self.assertFalse(os.path.exists(self.copilot_log))
+
+    def test_p_choice_cancel_does_not_invoke_refresh(self):
+        status, out = self._scripted_tty(self._refresh_env(), [
+            (self.EMPTY_PROMPT, "p\n"),
+            ("Model routing [Enter/r], advisory Fusion pools [w], cancel [q]:", "q\n"),
+            (self.EMPTY_PROMPT, "q\n"),
+        ])
+        self.assertEqual(status, 0, out)
+        self.assertIn("Cancelled", out)
+        self.assertEqual(self._calls(), [])
+        self.assertFalse(os.path.exists(self.copilot_log))
 
     def test_empty_list_p_applies_only_exact_yes_pauses_and_returns_without_launch(self):
         status, out = self._scripted_tty(self._refresh_env(), [

@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "kind": "copilot-toolkit-fusion-pools",
+  "notice": "Advisory preferences only; neither profiles nor pools constrain the runtime or establish provider safety.",
+  "constraints": {
+    "gemini-4-hydrogen": "Include only when high or xhigh reasoning effort is verifiably applied; otherwise omit. Gemini effort control is unverified.",
+    "provider": "Never send confidential data to prohibited providers. Pool membership does not establish provider safety."
+  },
+  "routes": {
+    "orchestrator": {"profile": "balance", "models": ["gpt-6.2-sol", "gpt-6.1-sol", "claude-sonnet-5.5"]},
+    "discovery": {"profile": "efficiency", "models": ["gpt-6-luna", "claude-haiku-5.5", "gpt-6.1-terra"]},
+    "planner": {"profile": "balance", "models": ["gpt-6.2-sol", "gpt-6.1-sol", "gemini-4-hydrogen"]},
+    "coder": {"profile": "balance", "models": ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gemini-4-hydrogen"]},
+    "coder.small_casual": {"profile": "efficiency", "models": ["gpt-6.1-terra", "claude-haiku-5.5"]},
+    "intermediate-coder": {"profile": "balance", "models": ["gpt-6.2-sol", "gpt-6.1-sol", "gemini-4-hydrogen"]},
+    "senior-coder": {"profile": "intelligence", "models": ["claude-opus-5.5", "gpt-6.2-sol", "gemini-4-neon", "gemini-4-carbon"]},
+    "reviewer": {"profile": "intelligence", "models": ["claude-sonnet-5.5", "gpt-6.1-terra", "gemini-4-hydrogen"]},
+    "reviewer.stronger": {"profile": "intelligence", "models": ["claude-opus-5.5", "claude-sonnet-5.5", "gemini-4-neon"]},
+    "tester": {"profile": "balance", "models": ["gpt-6.2-sol", "gpt-6.1-sol", "gemini-4-hydrogen"]},
+    "test-reviewer": {"profile": "intelligence", "models": ["claude-sonnet-5.5", "gpt-6.1-terra", "gemini-4-hydrogen"]},
+    "task": {"profile": "efficiency", "models": ["gpt-6-luna", "claude-haiku-5.5", "gpt-6.1-terra"]}
+  }
+}

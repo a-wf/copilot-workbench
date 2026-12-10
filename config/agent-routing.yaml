@@ -24,40 +24,40 @@ agents:
   # exactly one owns a batch (and its fixes); none is a sequential stage.
   discovery:
     role: Codebase Mapping Specialist
-    copilot: { model: gpt-6-luna, reasoning_effort: low, context_tier: long_context }
+    copilot: { model: auto, reasoning_effort: low, context_tier: long_context }
   planner:
     role: Implementation Planner
-    copilot: { model: gpt-6.1-sol, reasoning_effort: medium, context_tier: long_context }
+    copilot: { model: auto, reasoning_effort: medium, context_tier: long_context }
   coder:
     role: Routine Implementation Engineer
-    copilot: { model: gpt-6.1-sol, reasoning_effort: medium, context_tier: default }
+    copilot: { model: auto, reasoning_effort: medium, context_tier: default }
   intermediate-coder:
     role: Intermediate Implementation Engineer
-    copilot: { model: gpt-6.2-sol, reasoning_effort: high, context_tier: default }
+    copilot: { model: auto, reasoning_effort: high, context_tier: default }
   senior-coder:
     role: Senior Software Engineer / Architect
-    copilot: { model: claude-opus-5.5, reasoning_effort: high, context_tier: long_context }
+    copilot: { model: auto, reasoning_effort: high, context_tier: long_context }
   reviewer:
     role: Code Review Specialist
-    copilot: { model: claude-sonnet-5.5, reasoning_effort: high, context_tier: long_context }
+    copilot: { model: auto, reasoning_effort: high, context_tier: long_context }
   tester:
     role: Test Engineer
-    copilot: { model: gpt-6.1-sol, reasoning_effort: xhigh, context_tier: default }
+    copilot: { model: auto, reasoning_effort: xhigh, context_tier: default }
   test-reviewer:
     role: Test Coverage Reviewer
-    copilot: { model: claude-sonnet-5.5, reasoning_effort: high, context_tier: long_context }
+    copilot: { model: auto, reasoning_effort: high, context_tier: long_context }
 
 built_in_tools:
   task:
     role: Mechanical Shell Task Executor
-    copilot: { model: gpt-6-luna, reasoning_effort: low, context_tier: default }
+    copilot: { model: auto, reasoning_effort: low, context_tier: default }
 
 # Small/casual implementation requests must be delegated through the task
 # tool to the named custom agent; this is distinct from built-in task above.
 task_routing:
   small_casual_implementation:
     agent: coder
-    model: gpt-6.1-terra
+    model: auto
     reasoning_effort: low
     context_tier: default
   code_review:
@@ -66,7 +66,7 @@ task_routing:
     exempt_change_types: [pure_prose_docs, mechanical_git_only]
     default:
       agent: reviewer
-      model: claude-sonnet-5.5
+      model: auto
       reasoning_effort: high
       context_tier: long_context
     stronger_override:
@@ -74,7 +74,7 @@ task_routing:
       # the default reviewer unless the task is complex_or_high_risk.
       when: [senior_coder_authored, complex_or_high_risk, implementation_model_unknown]
       agent: reviewer
-      model: claude-opus-5.5
+      model: auto
       reasoning_effort: high
       context_tier: long_context
     review_budget: one_comprehensive_pass_plus_up_to_3_focused_verification_rounds

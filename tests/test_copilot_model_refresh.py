@@ -9,6 +9,8 @@ parser runs, but its transport is always injected.
 
 import contextlib
 import copy
+import difflib
+import fcntl
 import functools
 import hashlib
 import hmac
@@ -40,6 +42,22 @@ NEW = "gpt-6.2-sol"
 DOC_ONLY = "fixture-docs-only"
 USER_ONLY = "fixture-user-only"
 
+# Historical fixed defaults for price-comparison/transaction regressions.
+# These are deliberately independent of the current shipped Auto policy.
+LEGACY_MODELS = {
+    "discovery": "gpt-6-luna",
+    "planner": "gpt-6.1-sol",
+    "coder": "gpt-6.1-sol",
+    "coder.small_casual": "gpt-6.1-terra",
+    "intermediate-coder": "gpt-6.2-sol",
+    "senior-coder": "claude-opus-5.5",
+    "reviewer": "claude-sonnet-5.5",
+    "reviewer.stronger": "claude-opus-5.5",
+    "tester": "gpt-6.1-sol",
+    "test-reviewer": "claude-sonnet-5.5",
+    "task": "gpt-6-luna",
+}
+
 
 def load_module(name, path):
     spec = importlib.util.spec_from_file_location(name, str(path))
@@ -49,11 +67,11 @@ def load_module(name, path):
 
 
 class RefreshCase(unittest.TestCase):
-    # Preserve the existing cost-led contracts as EXPLICIT legacy-policy
-    # coverage. New balanced/compact tests below use the unadapted defaults.
+    # Legacy fixed-model baselines support both cost-led and balanced tests.
     TEST_POLICY = "cost-led"
     TEST_DETAILS = True
     INTERMEDIATE_FIXTURE_BASELINE = None
+    LEGACY_DEFAULTS = True
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="model-refresh-test-")
@@ -88,6 +106,17 @@ class RefreshCase(unittest.TestCase):
         self.mod.PRICING_MODULE = self.pricing
         self.routing = self.home / "routing.yaml"
         routing = (ROOT / "config" / "agent-routing.yaml").read_text(encoding="utf-8")
+        if self.LEGACY_DEFAULTS:
+            for key, model in LEGACY_MODELS.items():
+                if key == "coder.small_casual":
+                    pattern = r"(  small_casual_implementation:\n    agent: coder\n    model: )[^\n]+"
+                elif key == "reviewer.stronger":
+                    pattern = (r"(    stronger_override:\n(?:      #[^\n]*\n)*"
+                               r"      when: [^\n]+\n      agent: reviewer\n      model: )[^\n]+")
+                else:
+                    pattern = rf"(  {re.escape(key)}:\n    role: [^\n]+\n    copilot: \{{ model: )[^,]+"
+                routing, count = re.subn(pattern, rf"\g<1>{model}", routing)
+                self.assertEqual(count, 1, key)
         if self.INTERMEDIATE_FIXTURE_BASELINE:
             routing, count = re.subn(
                 r"(  intermediate-coder:\n    role: [^\n]+\n    copilot: \{ model: )[^,]+",
@@ -98,7 +127,11 @@ class RefreshCase(unittest.TestCase):
         os.environ["COPILOT_MODEL_REFRESH_ROUTING"] = str(self.routing)
         os.environ["COPILOT_MODEL_REFRESH_CATALOG"] = str(self.catalog_path)
         self.defaults, _, _ = self.mod.load_defaults(self.paths)
-        self.ids = sorted({v["model"] for v in self.defaults.values()} | {CHEAP})
+        ids = {v["model"] for v in self.defaults.values()} | {CHEAP}
+        if not self.LEGACY_DEFAULTS:
+            ids.discard("auto")
+            ids.update(self.mod.AUTO_POLICY_REFERENCES.values())
+        self.ids = sorted(ids)
         self.catalog = {
             "schema_version": 1, "kind": self.mod.CATALOG_KIND,
             "reviewed_on": "2026-11-15", "expires_on": "2026-12-15",
@@ -1212,6 +1245,66 @@ class TestLiveInstructions(RefreshCase):
         self.assertFalse(Path(self.paths.effective).exists())
         self.assertFalse(Path(self.paths.lock).exists())
 
+    def test_context_native_inheritance_beats_managed_models_and_survives_reset(self):
+        routes = ("coder.small_casual", "reviewer.stronger")
+        self.apply()
+        overrides = self.read_json(self.paths.state)["overrides"]
+        self.assertEqual([overrides[key]["model"] for key in routes], [CHEAP, CHEAP])
+
+        # A human changes /subagents after apply. Only the native model choice
+        # should affect the context routes, not the native effort or tier.
+        pins = {"model": "inherit", "effortLevel": "inherit", "contextTier": "inherit"}
+        after_reset = copy.deepcopy(self.initial_settings)
+        settings = self.read_json(self.paths.settings)
+        for agent in ("coder", "reviewer"):
+            settings["subagents"]["agents"][agent].update(pins)
+            after_reset["subagents"]["agents"][agent] = dict(pins)
+        self.write_json(self.paths.settings, settings)
+
+        expected = {key: dict(self.defaults[key], model="OMIT") for key in routes}
+        for stage in ("after-native-edit", "after-reset"):
+            with self.subTest(stage=stage):
+                if stage == "after-reset":
+                    rc, out, err = self.cli("reset", "--yes")
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(self.read_json(self.paths.state)["overrides"], {})
+                    self.assertEqual(self.read_json(self.paths.settings), after_reset)
+                before = self.routing_bytes()
+                rc, out, err = self.cli("status", "--instructions")
+                self.assertEqual(rc, 0, out + err)
+                live = self.live_routes(out)
+                self.assertEqual({key: live[key] for key in routes}, expected)
+                self.assertEqual(self.routing_bytes(), before)
+
+    def test_context_model_pins_win_over_inheritance_but_fixed_native_models_do_not(self):
+        context_pins = {"coder.small_casual": {"model": "small-pin"},
+                        "reviewer.stronger": {"model": "stronger-pin"}}
+        settings = copy.deepcopy(self.initial_settings)
+        for native_model, user_pins, expected_models in (
+                ("human-fixed", {}, {key: self.defaults[key]["model"] for key in context_pins}),
+                ("inherit", {}, dict.fromkeys(context_pins, "OMIT")),
+                ("inherit", context_pins, {key: pin["model"] for key, pin in context_pins.items()}),
+        ):
+            with self.subTest(native_model=native_model, user_pins=bool(user_pins)):
+                for agent in ("coder", "reviewer"):
+                    settings["subagents"]["agents"][agent] = {"model": native_model}
+                self.write_json(self.paths.settings, settings)
+                self.config["pins"] = user_pins
+                self.save_config()
+
+                before = self.routing_bytes()
+                config_before = Path(self.paths.user_config).read_bytes()
+                rc, out, err = self.cli("status", "--instructions")
+                self.assertEqual(rc, 0, out + err)
+                live = self.live_routes(out)
+                self.assertEqual({key: live[key] for key in context_pins},
+                                 {key: dict(self.defaults[key], model=model)
+                                  for key, model in expected_models.items()})
+                self.assertEqual([live[agent]["model"] for agent in ("coder", "reviewer")],
+                                 ["OMIT", "OMIT"])
+                self.assertEqual(self.routing_bytes(), before)
+                self.assertEqual(Path(self.paths.user_config).read_bytes(), config_before)
+
     def test_native_pins_alone_never_generate_or_claim_drift(self):
         settings = copy.deepcopy(self.initial_settings)
         settings["subagents"]["agents"]["coder"] = {
@@ -1725,13 +1818,13 @@ class LiveRefreshCase(RefreshCase):
     All transport is injected; no test contacts a public or private service.
     """
 
-    # Keep NEW a replacement candidate for every route in the synthetic
-    # comparison/transaction fixtures. RefreshCase tests the shipped defaults.
+    # Keep NEW a replacement candidate in synthetic legacy comparisons.
     INTERMEDIATE_FIXTURE_BASELINE = SOL
 
     def setUp(self):
         super().setUp()
-        self.ids.append(NEW)
+        if NEW not in self.ids:
+            self.ids.append(NEW)
         self.doc_facts = {mid: {
             "provider": "OpenAI", "release_status": "GA", "task_area": "Fixture coding",
             "excels_at": "Synthetic fixture tasks", "one_million_context": "Supported",
@@ -1853,6 +1946,441 @@ class LiveRefreshCase(RefreshCase):
         self.assertEqual(doc["proposal_id"], proposal_id)
         return next(a["n"] for a in doc["alternatives"]
                     if a["route"] == route and a["values"]["model"] == model)
+
+
+class TestAutoRouting(LiveRefreshCase):
+    """Fresh Auto routes, with synthetic evidence and no real network."""
+
+    LEGACY_DEFAULTS = False
+    INTERMEDIATE_FIXTURE_BASELINE = None
+    TEST_POLICY = None
+    TEST_DETAILS = False
+    machine = lambda self, output, marker: [
+        line.split("\t")[1:] for line in output.splitlines() if line.startswith(marker + "\t")]
+
+    def test_auto_uses_per_route_policy_references_not_an_auto_model_price(self):
+        self.assertEqual(self.mod.AUTO_POLICY_REFERENCES, LEGACY_MODELS)
+        self.assertTrue(all(v["model"] == "auto" for v in self.defaults.values()))
+        ctx = self.context()
+        self.assertNotIn("auto", ctx["universe"])
+        self.assertNotIn("inherit", ctx["universe"])
+        self.assertTrue(set(LEGACY_MODELS.values()) <= set(ctx["universe"]))
+        for key, reference in LEGACY_MODELS.items():
+            with self.subTest(route=key):
+                fixed = copy.deepcopy(self.defaults)
+                fixed[key]["model"] = reference
+                auto_policy = self.mod.route_policy(key, self.defaults, ctx["catalog"], ctx["today"], ctx["facts"])
+                fixed_policy = self.mod.route_policy(key, fixed, ctx["catalog"], ctx["today"], ctx["facts"])
+                self.assertEqual(auto_policy, fixed_policy)
+                self.assertIn(reference, auto_policy[0]["origin"])
+        for row in self.rows(ctx).values():
+            self.assertIsNone(row["current_cost"], row)
+            self.assertIsNone(row["proposed"], row)
+            self.assertTrue(row["alternatives"], row)
+            for alt in row["alternatives"]:
+                self.assertNotIn(alt["model"], ("auto", "inherit"))
+                self.assertEqual(alt["bases"], ["manual"])
+                self.assertIsNone(alt["current_cost"])
+                self.assertIsNone(alt["saving_text"])
+                self.assertEqual(self.mod.draft_ranking(ctx, row), [])
+
+    def test_auto_alternatives_obey_gates_and_pins(self):
+        self.config["pins"] = {"reviewer.stronger": {"model": "human-model"}}
+        self.save_config()
+        # A priced but wrong-task model and an unpriced model are not options.
+        self.doc_facts[CHEAP]["task_area"] = "Unrelated fixture area"
+        self.catalog["models"][CHEAP]["task_area"] = "Unrelated fixture area"
+        self.save_catalog()
+        self.markdown = b"\n".join(line for line in self.markdown.splitlines()
+                                  if not line.startswith(("| %s |" % NEW).encode()))
+        rows = self.rows(self.context())
+        self.assertEqual(rows["reviewer.stronger"]["alternatives"], [])
+        self.assertIn("pinned", rows["reviewer.stronger"]["reason"])
+        options = [a["model"] for a in rows["coder"]["alternatives"]]
+        self.assertTrue(options)
+        self.assertNotIn(CHEAP, options)
+        self.assertNotIn(NEW, options)
+
+    def test_auto_blocked_details_never_claim_cheaper_without_current_price(self):
+        self.config["available_models"]["models"] = []
+        self.save_config()
+        ctx = self.context()
+        row = self.rows(ctx)["coder"]
+        self.assertIsNone(row["current_cost"])
+        self.assertGreater(len(row["blocked"]), 5)
+        blocked = {model: {code for code, _ in reasons} for _, model, reasons in row["blocked"]}
+        # The priced-but-unassessed UNKNOWN fixture can fail earlier for
+        # missing evidence; the documented models reach the availability gate.
+        for model in self.ids:
+            self.assertIn(self.mod.REASON_AVAILABILITY, blocked[model], model)
+        rc, out, err = self.cli("preview", "--offline", "--details")
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("not eligible (price impact unknown):", out)
+        self.assertRegex(out, r"and \d+ more model\(s\) not eligible")
+        self.assertNotIn("not eligible (cheaper)", out)
+        self.assertNotIn("more cheaper model(s) not eligible", out)
+
+    def test_auto_reference_areas_and_categories_control_each_route(self):
+        fixtures = {
+            "gpt-6-luna": ("Quick fixture", "Lightweight"),
+            "gpt-6.1-terra": ("Quick fixture", "Versatile"),
+            SOL: ("Code fixture", "Powerful"),
+            NEW: ("Code fixture", "Versatile"),
+            CHEAP: ("Code fixture", "Lightweight"),
+            "claude-sonnet-5.5": ("Review fixture", "Powerful"),
+            "claude-opus-5.5": ("Review fixture", "Versatile"),
+        }
+        for model, (area, category) in fixtures.items():
+            self.doc_facts[model]["task_area"] = area
+            self.catalog["models"][model].update(task_area=area, category=category)
+            self.markdown = self.markdown.replace(
+                f"| {model} | GA | Powerful |".encode(),
+                f"| {model} | GA | {category} |".encode())
+        self.save_catalog()
+        ctx = self.context()
+        rows = self.rows(ctx)
+        expected = {
+            "discovery": ("Quick fixture", "Lightweight", {"gpt-6-luna", "gpt-6.1-terra"}),
+            "coder.small_casual": ("Quick fixture", "Versatile", {"gpt-6.1-terra"}),
+            "coder": ("Code fixture", "Powerful", {SOL}),
+            "intermediate-coder": ("Code fixture", "Versatile", {SOL, NEW}),
+            "reviewer": ("Review fixture", "Powerful", {"claude-sonnet-5.5"}),
+            "reviewer.stronger": ("Review fixture", "Versatile",
+                                  {"claude-sonnet-5.5", "claude-opus-5.5"}),
+        }
+        for key, (area, category, choices) in expected.items():
+            with self.subTest(route=key):
+                policy, error = self.mod.route_policy(
+                    key, self.defaults, ctx["catalog"], ctx["today"], ctx["facts"])
+                self.assertIsNone(error)
+                self.assertEqual((policy["areas"], policy["min_category"]), ([area], category))
+                self.assertEqual({a["model"] for a in rows[key]["alternatives"]}, choices)
+        blocked = {model: " ".join(text for _, text in reasons)
+                   for _, model, reasons in rows["coder"]["blocked"]}
+        self.assertIn("Category Versatile is below Powerful", blocked[NEW])
+        self.assertIn("task area 'Quick fixture' not accepted", blocked["gpt-6.1-terra"])
+        stronger_blocked = {model: " ".join(text for _, text in reasons)
+                            for _, model, reasons in rows["reviewer"]["blocked"]}
+        self.assertIn("Category Versatile is below Powerful", stronger_blocked["claude-opus-5.5"])
+
+    def test_auto_native_inherit_context_and_user_pin_precedence(self):
+        native = {"coder": {"model": "inherit", "reasoning_effort": "inherit",
+                            "context_tier": "inherit"},
+                  "reviewer": {"model": "fixed-native"}}
+        overrides = {key: dict(self.defaults[key], model=CHEAP)
+                     for key in ("coder.small_casual", "reviewer.stronger")}
+        pins = {"coder.small_casual": {"model": USER_ONLY}}
+        effective = self.mod.resolve_effective(self.defaults, overrides, pins, native)
+        self.assertEqual(effective["coder.small_casual"]["values"]["model"], USER_ONLY)
+        self.assertEqual(effective["coder.small_casual"]["sources"]["model"], "pin:user-config")
+        self.assertEqual(effective["reviewer.stronger"]["values"]["model"], CHEAP)
+        self.assertEqual(effective["reviewer.stronger"]["sources"]["model"], "managed")
+        effective = self.mod.resolve_effective(self.defaults, overrides, {}, native)
+        small = effective["coder.small_casual"]
+        self.assertEqual(small["values"], dict(self.defaults["coder.small_casual"], model="inherit"))
+        self.assertEqual(small["sources"]["model"], "pin:/subagents")
+        self.assertEqual(small["values"]["reasoning_effort"], "low")
+        self.assertEqual(small["values"]["context_tier"], "default")
+
+    def test_plain_options_render_select_apply_and_reset_without_auto_savings(self):
+        self.config["pins"] = {"reviewer.stronger": {"model": USER_ONLY}}
+        self.save_config()
+        config_before = Path(self.paths.user_config).read_bytes()
+        self.context()
+        before = self.routing_bytes()
+        rc, out, err = self.cli("propose", "--offline", "--details")
+        # A pre-existing context pin requires syncing generated routing files
+        # even though no model change is selected yet.
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("No model changes, but", out)
+        self.assertIn("price impact unknown", out)
+        self.assertIn("Auto has no fixed model price", out)
+        doc = self.read_json(self.paths.proposal)
+        self.assertEqual(doc["overrides"], {})
+        self.assertEqual(doc["selected"], [])
+        number = next(a["n"] for a in doc["alternatives"]
+                      if a["route"] == "coder" and a["values"]["model"] == NEW)
+        self.assertEqual(self.routing_bytes(), before)
+        rc, out, err = self.cli("select", "--proposal-id", doc["proposal_id"], "--choose", str(number))
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("price impact unknown", out)
+        self.assertNotIn("costs MORE", out)
+        selected = self.read_json(self.paths.proposal)
+        self.assertEqual(selected["overrides"], {"coder": dict(self.defaults["coder"], model=NEW)})
+        self.assertEqual(self.routing_bytes(), before)
+        rc, out, err = self.cli("apply", "--proposal-id", selected["proposal_id"])
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.read_json(self.paths.settings)["subagents"]["agents"]["coder"]["model"], NEW)
+        rc, out, err = self.cli("reset", "--yes")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.read_json(self.paths.settings), self.initial_settings)
+        self.assertEqual(Path(self.paths.user_config).read_bytes(), config_before)
+        self.assertEqual(self.read_json(self.paths.state)["overrides"], {})
+
+    def test_select_restores_one_managed_route_to_auto_preserving_another(self):
+        self.context()
+        rc, out, err = self.cli("propose", "--offline")
+        self.assertEqual(rc, 3, out + err)
+        first = self.read_json(self.paths.proposal)
+        numbers = [next(a["n"] for a in first["alternatives"]
+                        if a["route"] == key and a["values"]["model"] == model)
+                   for key, model in (("coder", NEW), ("planner", SOL))]
+        rc, out, err = self.cli("select", "--proposal-id", first["proposal_id"],
+                                "--choose", ",".join(map(str, numbers)))
+        self.assertEqual(rc, 0, out + err)
+        selected = self.read_json(self.paths.proposal)
+        rc, out, err = self.cli("apply", "--proposal-id", selected["proposal_id"])
+        self.assertEqual(rc, 0, out + err)
+        old = self.read_json(self.paths.state)["overrides"]
+        self.assertEqual({key: value["model"] for key, value in old.items()},
+                         {"coder": NEW, "planner": SOL})
+        planner_native = self.read_json(self.paths.settings)["subagents"]["agents"]["planner"]
+        before = self.routing_bytes()
+
+        rc, out, err = self.cli("propose", "--review", "--offline", "--details")
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("restore this route's shipped Auto default", out)
+        self.assertIn("price impact unknown", out)
+        self.assertNotIn("costs MORE", out)
+        proposal = self.read_json(self.paths.proposal)
+        auto = next(a["n"] for a in proposal["alternatives"]
+                    if a["route"] == "coder" and a["values"]["model"] == "auto")
+        rc, out, err = self.cli("select", "--proposal-id", proposal["proposal_id"], "--choose", str(auto))
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("price impact unknown", out)
+        self.assertIn("Auto: selected model, availability and reasoning level are not verified", out)
+        self.assertNotIn("costs MORE", out)
+        self.assertEqual(self.machine(out, "CHECK"), [])
+        self.assertEqual(self.machine(out, "LEVEL"), [])
+        chosen = self.read_json(self.paths.proposal)
+        self.assertEqual(chosen["route_changes"], ["coder"])
+        self.assertEqual(set(chosen["overrides"]), {"planner"})
+        self.assertEqual(self.routing_bytes(), before)
+        rc, out, err = self.cli("apply", "--proposal-id", chosen["proposal_id"])
+        self.assertEqual(rc, 0, out + err)
+        state = self.read_json(self.paths.state)
+        self.assertEqual(set(state["overrides"]), {"planner"})
+        self.assertEqual(state["overrides"]["planner"]["model"], SOL)
+        self.assertEqual(self.read_json(self.paths.settings)["subagents"]["agents"]["planner"], planner_native)
+        rc, out, err = self.cli("status", "--instructions")
+        self.assertEqual(rc, 0, out + err)
+        routes = self.live_routes(out)
+        self.assertEqual(routes["coder"], self.defaults["coder"])
+        self.assertEqual(routes["planner"], dict(self.defaults["planner"], model=SOL))
+
+    def test_auto_draft_manual_choice_renders_and_applies_only_after_accept(self):
+        self.context()
+        before = self.routing_bytes()
+        rc, out, err = self.cli("propose", "--review", "--draft", "--offline")
+        self.assertEqual(rc, 3, out + err)
+        doc = self.read_json(self.paths.proposal)
+        self.assertEqual(self.machine(out, "DRAFT"), [["choose", "0", "0"]])
+        self.assertEqual(doc["overrides"], {})
+        self.assertTrue(all(row["decision"] == "kept" for row in doc["draft"]["rows"]))
+        index = next(i for i, route in enumerate(self.mod.ROUTES, 1) if route["key"] == "coder")
+        rc, out, err = self.cli("draft", "--proposal-id", doc["proposal_id"], "--do", f"o {index}")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("price impact unknown", out)
+        self.assertNotIn("% cheaper", out)
+        rc, out, err = self.cli("draft", "--proposal-id", doc["proposal_id"], "--do", f"o {index}.1")
+        self.assertEqual(rc, 0, out + err)
+        drafted = self.read_json(self.paths.proposal)
+        row = next(r for r in drafted["draft"]["rows"] if r["route"] == "coder")
+        self.assertEqual(row["basis"], "manual")
+        self.assertEqual(row["decision"], "open")
+        self.assertEqual(self.routing_bytes(), before)
+        rc, out, err = self.cli("draft", "--proposal-id", drafted["proposal_id"], "--do", f"a {index}")
+        self.assertEqual(rc, 0, out + err)
+        accepted = self.read_json(self.paths.proposal)
+        self.assertEqual(self.machine(out, "DRAFT"), [["final", "0", "1"]])
+        self.assertEqual(accepted["overrides"], {"coder": row["values"]})
+        self.assertEqual(self.routing_bytes(), before)
+        rc, out, err = self.cli("apply", "--proposal-id", accepted["proposal_id"])
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.read_json(self.paths.settings)["subagents"]["agents"]["coder"]["model"],
+                         row["values"]["model"])
+
+    def real_menu_fixture(self):
+        # Reuse the repository's strict PTY driver, but run the real helper
+        # and real menu with synthetic caches dated for the subprocess clock.
+        menu = load_module("auto_menu_test_driver", ROOT / "tests" / "test_copilot_s.py")
+        harness = menu.TestModelRefreshMenu("runTest")
+        harness.setUp()
+        self.addCleanup(harness.doCleanups)
+        now = time.time()
+        today = datetime.fromtimestamp(now, timezone.utc).date()
+        self.catalog["reviewed_on"] = today.isoformat()
+        self.catalog["expires_on"] = (today + timedelta(days=30)).isoformat()
+        self.catalog["sources"]["fixture"]["retrieved_on"] = today.isoformat()
+        if "available_models" in self.config:
+            self.config["available_models"]["verified_on"] = today.isoformat()
+        if "verified_capabilities" in self.config:
+            self.config["verified_capabilities"]["verified_on"] = today.isoformat()
+        self.save_catalog()
+        self.save_config()
+        self.pricing.SUPPORT_DIR = os.path.join(harness.home, ".copilot", "task-reports")
+        self.seed_cache(now=now)
+        cache = self.seed_docs()
+        for source in cache["sources"].values():
+            source["fetched_epoch"] = now
+            source["fetched_at"] = self.mod.now_iso(now)
+        self.write_json(self.paths.capabilities, cache)
+        env = harness._env({
+            "COPILOT_HOME": str(self.home / "custom-copilot"),
+            "COPILOT_MODEL_REFRESH_ROUTING": str(self.routing),
+            "COPILOT_MODEL_REFRESH_CATALOG": str(self.catalog_path),
+            "COPILOT_MODEL_REFRESH_HELPER": str(HELPER),
+            "COPILOT_TASK_REPORT_HELPER": str(REPORT),
+            "COPILOT_TASK_REPORT_PRICING_FETCH": "0",
+            "COPILOT_MODEL_REFRESH_DOCS_FETCH": "0",
+            "COPILOT_MODEL_REFRESH_BENCHMARKS_FETCH": "0",
+            "TZ": "UTC0",
+        })
+        return harness, env
+
+    def menu_choice(self, route, model):
+        doc = self.read_json(self.paths.proposal)
+        choices = [a for a in doc["alternatives"] if a["route"] == route]
+        ordinal = next(i for i, alt in enumerate(choices, 1) if alt["values"]["model"] == model)
+        row = next(i for i, item in enumerate(self.mod.ROUTES, 1) if item["key"] == route)
+        return f"o {row}.{ordinal}\n"
+
+    def test_real_menu_p_manual_auto_choice_with_isolated_offline_fixtures(self):
+        self.config["pins"] = {"reviewer.stronger": {"model": USER_ONLY}}
+        harness, env = self.real_menu_fixture()
+        config_before = Path(self.paths.user_config).read_bytes()
+        index = next(i for i, route in enumerate(self.mod.ROUTES, 1) if route["key"] == "coder")
+        table = "q/Enter = cancel:"
+        status, out = harness._scripted_tty(env, [
+            (harness.EMPTY_PROMPT, "p\n"),
+            ("Model routing [Enter/r], advisory Fusion pools [w], cancel [q]:", "\n"),
+            (table, f"o {index}\n"),
+            (table, f"o {index}.1\n"),
+            (table, f"a {index}\n"),
+            ("anything else cancels:", "yes\n"),
+            (harness.PAUSE, "\n"),
+            (harness.EMPTY_PROMPT, "q\n"),
+        ], timeout=30)
+        self.assertEqual(status, 0, out)
+        self.assertIn("price impact unknown", out)
+        self.assertNotIn("% cheaper", out)
+        self.assertFalse(os.path.exists(harness.copilot_log))
+        chosen = self.read_json(self.paths.state)["overrides"]["coder"]["model"]
+        self.assertIn(chosen, self.ids)
+        self.assertNotEqual(chosen, "auto")
+        reset = subprocess.run([sys.executable, "-B", str(HELPER), "reset", "--yes"],
+                               env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(reset.returncode, 0, reset.stdout + reset.stderr)
+        self.assertEqual(self.read_json(self.paths.settings), self.initial_settings)
+        self.assertEqual(Path(self.paths.user_config).read_bytes(), config_before)
+
+    def test_real_menu_p_unverified_auto_choice_requires_checks_and_final_yes(self):
+        self.config.pop("available_models")
+        self.config["verified_capabilities"]["models"].pop(NEW)
+        harness, env = self.real_menu_fixture()
+        before = self.routing_bytes()
+        config_before = Path(self.paths.user_config).read_bytes()
+        row = next(i for i, item in enumerate(self.mod.ROUTES, 1) if item["key"] == "coder")
+        table = "q/Enter = cancel:"
+        level_prompt = f"Does /model offer reasoning level 'medium' for {NEW}?"
+        refusal = []
+
+        def premature_apply():
+            proposal = self.read_json(self.paths.proposal)
+            self.assertEqual(proposal["route_changes"], ["coder"])
+            self.assertEqual(proposal["overrides"]["coder"]["model"], NEW)
+            applied = subprocess.run(
+                [sys.executable, "-B", str(HELPER), "apply", "--proposal-id", proposal["proposal_id"]],
+                env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(applied.returncode, 4, applied.stdout + applied.stderr)
+            self.assertIn("not confirmed (tentative)", applied.stderr)
+            self.assertEqual(self.routing_bytes(), before)
+            refusal.append(applied.stderr)
+            return "y\n"
+
+        def final_yes():
+            self.assertEqual(self.routing_bytes(), before)
+            self.assertFalse(Path(self.paths.verified).exists())
+            return "yes\n"
+
+        def choose():
+            return self.menu_choice("coder", NEW)
+
+        status, out = harness._scripted_tty(env, [
+            (harness.EMPTY_PROMPT, "p\n"), (table, f"o {row}\n"),
+            (table, choose), (table, f"a {row}\n"),
+            (harness.AVAILABLE, premature_apply), (level_prompt, "y\n"),
+            (harness.PAUSE, "\n"),
+            # Premature apply discards that proposal; start a fresh review.
+            (harness.EMPTY_PROMPT, "p\n"), (table, f"o {row}\n"),
+            (table, choose), (table, f"a {row}\n"),
+            (harness.AVAILABLE, "y\n"), (level_prompt, "y\n"),
+            ("anything else cancels:", final_yes),
+            (harness.PAUSE, "\n"), (harness.EMPTY_PROMPT, "q\n"),
+        ], timeout=45)
+        self.assertEqual(status, 0, out)
+        self.assertEqual(len(refusal), 1)
+        self.assertIn("price impact unknown", out)
+        self.assertEqual(self.read_json(self.paths.state)["overrides"]["coder"]["model"], NEW)
+        self.assertFalse(Path(self.paths.verified).exists())
+        self.assertEqual(Path(self.paths.user_config).read_bytes(), config_before)
+        self.assertFalse(os.path.exists(harness.copilot_log))
+
+    def test_real_menu_p_restores_only_one_override_with_unknown_prices(self):
+        self.config["pins"] = {"reviewer.stronger": {"model": USER_ONLY}}
+        harness, env = self.real_menu_fixture()
+        config_before = Path(self.paths.user_config).read_bytes()
+        index = {item["key"]: i for i, item in enumerate(self.mod.ROUTES, 1)}
+        coder, planner = index["coder"], index["planner"]
+        table = "q/Enter = cancel:"
+        status, out = harness._scripted_tty(env, [
+            (harness.EMPTY_PROMPT, "p\n"),
+            (table, lambda: self.menu_choice("coder", NEW)),
+            (table, lambda: self.menu_choice("planner", SOL)),
+            (table, f"a {coder},{planner}\n"),
+            ("anything else cancels:", "yes\n"),
+            (harness.PAUSE, "\n"), (harness.EMPTY_PROMPT, "q\n"),
+        ], timeout=30)
+        self.assertEqual(status, 0, out)
+        old = self.read_json(self.paths.state)["overrides"]
+        self.assertEqual({key: value["model"] for key, value in old.items()},
+                         {"coder": NEW, "planner": SOL})
+        planner_native = self.read_json(self.paths.settings)["subagents"]["agents"]["planner"]
+        # Neither the managed model nor Auto has a known price now.
+        self.markdown = b"\n".join(line for line in self.markdown.splitlines()
+                                  if not line.startswith(("| %s |" % NEW).encode()))
+        self.seed_cache(now=time.time())
+        before = self.routing_bytes()
+
+        def confirm_only_coder():
+            doc = self.read_json(self.paths.proposal)
+            self.assertEqual(doc["route_changes"], ["coder"])
+            self.assertEqual(set(doc["overrides"]), {"planner"})
+            self.assertEqual(self.routing_bytes(), before)
+            return "yes\n"
+
+        status, out = harness._scripted_tty(env, [
+            (harness.EMPTY_PROMPT, "p\n"), (table, f"o {coder}\n"),
+            (table, lambda: self.menu_choice("coder", "auto")),
+            (table, f"a {coder}\n"), ("anything else cancels:", confirm_only_coder),
+            (harness.PAUSE, "\n"), (harness.EMPTY_PROMPT, "q\n"),
+        ], timeout=30)
+        self.assertEqual(status, 0, out)
+        self.assertIn("price impact unknown", out)
+        self.assertIn("restore this route's shipped Auto default", " ".join(out.split()))
+        self.assertNotIn("costs MORE", out)
+        state = self.read_json(self.paths.state)
+        self.assertEqual(set(state["overrides"]), {"planner"})
+        self.assertEqual(state["overrides"]["planner"]["model"], SOL)
+        self.assertEqual(self.read_json(self.paths.settings)["subagents"]["agents"]["planner"], planner_native)
+        self.assertEqual(Path(self.paths.user_config).read_bytes(), config_before)
+        self.assertFalse(os.path.exists(harness.copilot_log))
+        live = subprocess.run([sys.executable, "-B", str(HELPER), "status", "--instructions"],
+                              env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(live.returncode, 0, live.stdout + live.stderr)
+        routes = self.live_routes(live.stdout)
+        self.assertEqual(routes["coder"], self.defaults["coder"])
+        self.assertEqual(routes["planner"], dict(self.defaults["planner"], model=SOL))
 
 
 class TestLiveCapabilityRefresh(LiveRefreshCase):
@@ -4177,8 +4705,11 @@ class TestBalancedBenchmarkRefresh(LiveRefreshCase):
             pair, efforts=tuple(self.benchmark_efforts[mid] for mid, _ in pair["models"]))
 
     def context(self, ages=None, benchmark_age=0):
-        self.seed_cache()
+        snapshot = self.seed_cache()
         self.seed_docs(ages)
+        # Seal the same official identity candidates that build_context uses
+        # before creating this synthetic on-disk leaderboard cache.
+        self.mod.refresh_benchmarks(self.paths, NOW, self.pricing, False, True, snapshot)
         self.b.refresh(self.paths.benchmarks, NOW - benchmark_age, True,
                        fetcher=lambda url, timeout, cap, deadline:
                        self.fetch_benchmarks(url, timeout, cap))
@@ -5972,6 +6503,837 @@ class TestDraftRecommendationPolicy(LiveRefreshCase):
 # Share the established benchmark fixtures without inheriting their tests.
 for _name in ("fetch_benchmarks", "context", "whole_home"):
     setattr(TestDraftRecommendationPolicy, _name, getattr(TestBalancedBenchmarkRefresh, _name))
+
+
+class TestFusionPools(RefreshCase):
+    """Advisory transactions use a disposable, genuinely indexed checkout."""
+
+    def setUp(self):
+        # macOS commonly exposes TMPDIR through /var -> /private/var.
+        with mock.patch.object(tempfile, "tempdir", os.path.realpath(tempfile.gettempdir())):
+            super().setUp()
+        self.checkout = self.home / "checkout"
+        self.make_checkout(self.checkout)
+        self.project = self.checkout / "config" / "fusion-pools.json"
+        self.local = Path(self.paths.state_dir) / "fusion-pools.json"
+        self.write(self.local, self.project.read_bytes())
+        self.config["pins"] = {"coder": {"model": "human-choice"}}
+        self.save_config()
+
+    def make_checkout(self, root):
+        self.write(root / "config" / "fusion-pools.json",
+                   (ROOT / "config" / "fusion-pools.json").read_bytes())
+        self.write(root / "bin" / "copilot-s", "fixture\n")
+        self.write(root / "bin" / "copilot-model-refresh.py", "fixture\n")
+        subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(root), "add", "bin/copilot-s",
+                        "bin/copilot-model-refresh.py"], check=True, capture_output=True)
+
+    def snapshot(self):
+        paths = (self.project, self.local, Path(self.paths.settings), Path(self.paths.user_config),
+                 Path(self.paths.instructions), Path(self.paths.effective), Path(self.paths.state))
+        return {p: p.read_bytes() if p.exists() else None for p in paths}
+
+    def option(self, route, model):
+        project = self.read_json(self.project)
+        local = self.read_json(self.local) if self.local.exists() else project
+        options = [(r, m) for r in self.mod.FUSION_ROUTES
+                   for m in sorted(set(project["routes"][r]["models"]) |
+                                   set(local["routes"][r]["models"]))]
+        return options.index((route, model)) + 1
+
+    def update(self, answers, suggestions=()):
+        class Inputs(TerminalInput):
+            def __init__(self, values):
+                super().__init__()
+                self.values = iter(values)
+
+            def readline(self, *args):
+                value = next(self.values, "")
+                return (value() if callable(value) else value) + "\n"
+
+        with mock.patch.object(self.mod.sys, "stdin", Inputs(answers)), \
+                mock.patch.object(self.mod, "fusion_suggestions",
+                                  side_effect=lambda *args: (list(suggestions), "synthetic evidence")):
+            return self.cli("fusion-update")
+
+    def test_exact_diff_removes_from_divergent_pools_and_preserves_routing(self):
+        local = self.read_json(self.local)
+        local["routes"]["coder"]["models"].append("local-only")
+        self.write_json(self.local, local)
+        before = self.snapshot()
+        n = self.option("coder", "gpt-6.1-sol")
+        rc, out, err = self.update([str(self.checkout), str(n), "yes"])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn(f"{n:3}. remove coder / gpt-6.1-sol", out)
+        self.assertIn("not enforced", out)
+        for path in (self.project, self.local):
+            expected = json.loads(before[path])
+            expected["routes"]["coder"]["models"].remove("gpt-6.1-sol")
+            self.assertEqual(self.read_json(path), expected)
+            expected_text = json.dumps(expected, indent=2, ensure_ascii=False) + "\n"
+            diff = "".join(difflib.unified_diff(
+                before[path].decode().splitlines(True), expected_text.splitlines(True),
+                fromfile=str(path), tofile=str(path)))
+            self.assertIn(diff, out)
+        self.assertIn("local-only", self.read_json(self.local)["routes"]["coder"]["models"])
+        self.assertNotIn("local-only", self.read_json(self.project)["routes"]["coder"]["models"])
+        self.assertEqual({p: self.snapshot()[p] for p in before if p not in (self.project, self.local)},
+                         {p: before[p] for p in before if p not in (self.project, self.local)})
+        rc, status, err = self.cli("fusion-status")
+        self.assertEqual(rc, 0, status + err)
+        self.assertIn("Advisory only; not enforced", status)
+        self.assertIn("coder:", status)
+        self.assertIn("local-only", status)
+
+    def test_selected_addition_is_reviewed_and_applied_to_both_pools(self):
+        before = self.snapshot()
+        suggestion = ("coder", "fixture-new", "synthetic dated evidence and prices")
+        rc, out, err = self.update([str(self.checkout), "1", "yes"], [suggestion])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("1. add coder / fixture-new", out)
+        self.assertIn("synthetic dated evidence and prices", out)
+        for path in (self.project, self.local):
+            expected = json.loads(before[path])
+            expected["routes"]["coder"]["models"].append("fixture-new")
+            self.assertEqual(self.read_json(path), expected)
+            expected_text = json.dumps(expected, indent=2, ensure_ascii=False) + "\n"
+            diff = "".join(difflib.unified_diff(
+                before[path].decode().splitlines(True), expected_text.splitlines(True),
+                fromfile=str(path), tofile=str(path)))
+            self.assertIn(diff, out)
+        self.assertEqual(self.snapshot()[Path(self.paths.settings)], before[Path(self.paths.settings)])
+        self.assertEqual(self.snapshot()[Path(self.paths.user_config)], before[Path(self.paths.user_config)])
+
+    def test_cancel_invalid_selection_and_nonexact_confirmation_never_change_targets(self):
+        n = self.option("coder", "gpt-6.1-sol")
+        for answers, code in (([""], 3), ([str(self.checkout), ""], 3),
+                              ([str(self.checkout), "garbage"], 4),
+                              ([str(self.checkout), "9999"], 4),
+                              ([str(self.checkout), str(n), "YES"], 3),
+                              ([str(self.checkout), str(n), "yes "], 3)):
+            with self.subTest(answers=answers):
+                before = self.snapshot()
+                rc, out, err = self.update(answers)
+                self.assertEqual(rc, code, out + err)
+                self.assertEqual(self.snapshot(), before)
+                self.assertFalse((Path(self.paths.state_dir) / "fusion-pools-journal.json").exists())
+
+    def test_selected_addition_evidence_is_rechecked_before_writing(self):
+        suggestions = [("coder", "fixture-new", "initial evidence")]
+        before = self.snapshot()
+
+        def withdraw_evidence():
+            suggestions.clear()
+            return "yes"
+
+        rc, out, err = self.update([str(self.checkout), "1", withdraw_evidence], suggestions)
+        self.assertEqual(rc, 4, out + err)
+        self.assertIn("evidence changed", err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_refuses_unvalidated_and_symlink_paths(self):
+        link = self.home / "linked-checkout"
+        link.symlink_to(self.checkout, target_is_directory=True)
+        other = self.home / "not-checkout"
+        (other / "config").mkdir(parents=True)
+        for path in ("relative", str(link), str(other), str(self.checkout / "config")):
+            with self.subTest(path=path):
+                before = self.snapshot()
+                rc, out, err = self.update([path])
+                self.assertEqual(rc, 4, out + err)
+                self.assertEqual(self.snapshot(), before)
+        original = self.project.read_bytes()
+        self.project.unlink()
+        self.project.symlink_to(self.local)
+        rc, out, err = self.update([str(self.checkout)])
+        self.assertEqual(rc, 4, out + err)
+        self.assertIn("symlink", err)
+        self.assertEqual(self.local.read_bytes(), original)
+
+    def test_changed_input_or_held_cooperative_lock_refuses_apply(self):
+        for which in ("project", "local", "lock"):
+            with self.subTest(which=which):
+                original_project, original_local = self.project.read_bytes(), self.local.read_bytes()
+                n = self.option("coder", "gpt-6.1-sol")
+                lock = None
+                if which == "lock":
+                    lock = open(Path(self.paths.state_dir) / ".fusion-pools.lock", "a+")
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def confirm():
+                    if which != "lock":
+                        target = self.project if which == "project" else self.local
+                        target.write_bytes(target.read_bytes() + b"\n")
+                    return "yes"
+
+                try:
+                    rc, out, err = self.update([str(self.checkout), str(n), confirm])
+                    self.assertEqual(rc, 4, out + err)
+                    self.assertEqual(self.project.read_bytes(), original_project + (b"\n" if which == "project" else b""))
+                    self.assertEqual(self.local.read_bytes(), original_local + (b"\n" if which == "local" else b""))
+                finally:
+                    if lock:
+                        lock.close()
+                    self.project.write_bytes(original_project)
+                    self.local.write_bytes(original_local)
+
+    def test_replace_failure_rolls_back_both_targets(self):
+        before = self.snapshot()
+        n = self.option("coder", "gpt-6.1-sol")
+        original = self.mod.atomic_write_bytes
+        failed = []
+
+        def fail_local(path, data, mode=0o600):
+            if str(path) == str(self.local) and not failed:
+                failed.append(True)
+                raise OSError("injected local replacement failure")
+            return original(path, data, mode)
+
+        with mock.patch.object(self.mod, "atomic_write_bytes", side_effect=fail_local):
+            rc, out, err = self.update([str(self.checkout), str(n), "yes"])
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertIn("injected local replacement failure", err)
+        self.assertEqual(failed, [True])
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((Path(self.paths.state_dir) / "fusion-pools-journal.json").exists())
+
+    def test_abrupt_exit_requires_same_checkout_and_explicit_recovery(self):
+        before = self.snapshot()
+        n = self.option("coder", "gpt-6.1-sol")
+        child = (
+            "import importlib.util,io,os,sys\n"
+            "s=importlib.util.spec_from_file_location('r',sys.argv[1]);"
+            "m=importlib.util.module_from_spec(s);s.loader.exec_module(m)\n"
+            "class T(io.StringIO):\n def isatty(self): return True\n"
+            "sys.stdin=T(sys.argv[2]+'\\n'+sys.argv[3]+'\\nyes\\n')\n"
+            "original=m.atomic_write_bytes\n"
+            "def crash(path,data,mode=0o600):\n"
+            " original(path,data,mode)\n"
+            " if path==sys.argv[4]: os._exit(77)\n"
+            "m.atomic_write_bytes=crash\n"
+            "sys.exit(m.main(['fusion-update']))\n"
+        )
+        result = subprocess.run([sys.executable, "-B", "-c", child, str(HELPER),
+                                 str(self.checkout), str(n), str(self.project)],
+                                env=dict(os.environ, COPILOT_TASK_REPORT_PRICING_FETCH="0"),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
+        journal = Path(self.paths.state_dir) / "fusion-pools-journal.json"
+        self.assertTrue(journal.exists())
+        self.assertNotEqual(self.project.read_bytes(), before[self.project])
+        partial = self.snapshot()
+        rc, out, err = self.update([str(self.checkout), ""])
+        self.assertEqual(rc, 3, out + err)
+        self.assertEqual(self.snapshot(), partial)
+        second = self.home / "second"
+        self.make_checkout(second)
+        rc, out, err = self.update([str(second), "recover"])
+        self.assertEqual(rc, 4, out + err)
+        self.assertTrue(journal.exists())
+        self.assertEqual(self.snapshot(), partial)
+        self.project.write_bytes(b"human edit after crash\n")
+        human = self.snapshot()
+        rc, out, err = self.update([str(self.checkout), "recover"])
+        self.assertEqual(rc, 4, out + err)
+        self.assertIn("conflict", err)
+        self.assertTrue(journal.exists())
+        self.assertEqual(self.snapshot(), human)
+        self.project.write_bytes(partial[self.project])
+        rc, out, err = self.update([str(self.checkout), "recover", ""])
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("rolled back", out)
+        self.assertFalse(journal.exists())
+        self.assertEqual(self.snapshot(), before)
+
+    def crash_after_replacing(self, target):
+        n = self.option("coder", "gpt-6.1-sol")
+        child = (
+            "import importlib.util,io,os,sys\n"
+            "s=importlib.util.spec_from_file_location('r',sys.argv[1]);"
+            "m=importlib.util.module_from_spec(s);s.loader.exec_module(m)\n"
+            "class T(io.StringIO):\n def isatty(self): return True\n"
+            "sys.stdin=T(sys.argv[2]+'\\n'+sys.argv[3]+'\\nyes\\n')\n"
+            "original=os.replace\n"
+            "def crash(src,dst):\n"
+            " original(src,dst)\n"
+            " if dst==sys.argv[4]: os._exit(77)\n"
+            "m.os.replace=crash\n"
+            "sys.exit(m.main(['fusion-update']))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", child, str(HELPER), str(self.checkout), str(n), str(target)],
+            env=dict(os.environ, COPILOT_TASK_REPORT_PRICING_FETCH="0"),
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
+        journal = Path(self.paths.state_dir) / "fusion-pools-journal.json"
+        self.assertTrue(journal.exists())
+        return journal
+
+    def test_absent_local_crash_requires_recovery_and_restores_modes(self):
+        self.local.unlink()
+        os.chmod(self.project, 0o640)
+        before = self.snapshot()
+        journal = self.crash_after_replacing(self.local)
+        self.assertTrue(self.local.exists())
+        self.assertEqual(stat.S_IMODE(self.local.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.project.stat().st_mode), 0o640)
+        partial = self.snapshot()
+        rc, out, err = self.cli("fusion-status")
+        self.assertEqual(rc, 4, out + err)
+        self.assertIn("unfinished Fusion transaction", err)
+        self.assertNotIn("coder:", out)
+        self.assertEqual(self.snapshot(), partial)
+        rc, out, err = self.update([str(self.checkout), "recover", ""])
+        self.assertEqual(rc, 3, out + err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(stat.S_IMODE(self.project.stat().st_mode), 0o640)
+        self.assertFalse(self.local.exists())
+        self.assertFalse(journal.exists())
+
+    def test_os_replace_failure_rolls_back_existing_files_and_modes(self):
+        os.chmod(self.project, 0o640)
+        os.chmod(self.local, 0o604)
+        before = self.snapshot()
+        n = self.option("coder", "gpt-6.1-sol")
+        original = os.replace
+        failures = []
+
+        def fail_local(src, dest):
+            if os.fspath(dest) == str(self.local) and not failures:
+                failures.append(True)
+                raise OSError("injected os.replace failure")
+            return original(src, dest)
+
+        with mock.patch.object(self.mod.os, "replace", side_effect=fail_local):
+            rc, out, err = self.update([str(self.checkout), str(n), "yes"])
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertIn("injected os.replace failure", err)
+        self.assertEqual(failures, [True])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(stat.S_IMODE(self.project.stat().st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE(self.local.stat().st_mode), 0o604)
+        self.assertFalse((Path(self.paths.state_dir) / "fusion-pools-journal.json").exists())
+        rc, out, err = self.update([str(self.checkout), str(n), "yes"])
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(stat.S_IMODE(self.project.stat().st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE(self.local.stat().st_mode), 0o604)
+
+    def test_status_refuses_while_local_lock_is_held_without_journal(self):
+        lock_path = Path(self.paths.state_dir) / ".fusion-pools.lock"
+        with lock_path.open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            before = self.snapshot()
+            rc, out, err = self.cli("fusion-status")
+            self.assertEqual(rc, 4, out + err)
+            self.assertIn("transaction in progress", err)
+            self.assertNotIn("coder:", out)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_unsafe_journals_and_changed_backups_never_restore(self):
+        journal = self.crash_after_replacing(self.project)
+        valid = self.read_json(journal)
+        backup = Path(valid["entries"][0]["backup"])
+        backup_bytes = backup.read_bytes()
+        foreign = self.home / "foreign"
+        foreign.write_bytes(b"untouched\n")
+        partial = self.snapshot()
+        for case in ("foreign-target", "foreign-backup", "bad-hash", "changed-backup", "symlink-backup"):
+            with self.subTest(case=case):
+                doc = copy.deepcopy(valid)
+                if case == "foreign-target":
+                    doc["entries"][0]["path"] = str(foreign)
+                elif case == "foreign-backup":
+                    doc["entries"][0]["backup"] = str(foreign)
+                elif case == "bad-hash":
+                    doc["entries"][0]["old"] = "not-a-hash"
+                elif case == "changed-backup":
+                    backup.write_bytes(b"changed by another writer\n")
+                else:
+                    backup.unlink()
+                    backup.symlink_to(foreign)
+                self.write_json(journal, doc)
+                journal_bytes = journal.read_bytes()
+                try:
+                    rc, out, err = self.cli("fusion-status")
+                    self.assertEqual(rc, 4, out + err)
+                    self.assertIn("unfinished Fusion transaction", err)
+                    self.assertNotIn("coder:", out)
+                    rc, out, err = self.update([str(self.checkout), "recover"])
+                    self.assertEqual(rc, 4, out + err)
+                    self.assertEqual(self.snapshot(), partial)
+                    self.assertEqual(journal.read_bytes(), journal_bytes)
+                    self.assertEqual(foreign.read_bytes(), b"untouched\n")
+                finally:
+                    if backup.is_symlink():
+                        backup.unlink()
+                    backup.write_bytes(backup_bytes)
+        self.write_json(journal, valid)
+        rc, out, err = self.update([str(self.checkout), "recover", ""])
+        self.assertEqual(rc, 3, out + err)
+        self.assertFalse(journal.exists())
+
+    def test_checkout_lock_serializes_different_copilot_homes(self):
+        other = self.home / "other-home"
+        (other / "model-refresh").mkdir(parents=True)
+        lock = self.checkout / ".git" / "copilot-toolkit-fusion.lock"
+        local_lock = other / "model-refresh" / ".fusion-pools.lock"
+        child = (
+            "import fcntl,sys\n"
+            "a=open(sys.argv[1],'a+');b=open(sys.argv[2],'a+')\n"
+            "fcntl.flock(a,fcntl.LOCK_EX);fcntl.flock(b,fcntl.LOCK_EX)\n"
+            "print('locked',flush=True);sys.stdin.readline()\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-B", "-c", child, str(lock), str(local_lock)],
+                                env=dict(os.environ, COPILOT_HOME=str(other)),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "locked")
+            before = self.snapshot()
+            n = self.option("coder", "gpt-6.1-sol")
+            rc, out, err = self.update([str(self.checkout), str(n), "yes"])
+            self.assertEqual(rc, 4, out + err)
+            self.assertIn("another Fusion update holds", err)
+            self.assertEqual(self.snapshot(), before)
+            self.assertFalse((Path(self.paths.state_dir) / "fusion-pools-journal.json").exists())
+        finally:
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+            stdout, stderr = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, stdout + stderr)
+
+    def test_checkout_and_home_symlink_ancestors_resolve_but_final_entries_do_not(self):
+        alias = self.home / "alias"
+        alias.symlink_to(self.home, target_is_directory=True)
+        selected = alias / "checkout"
+        aliased_home = alias / "custom-copilot"
+        before = self.snapshot()
+        n = self.option("coder", "gpt-6.1-sol")
+        with mock.patch.dict(os.environ, {"COPILOT_HOME": str(aliased_home)}):
+            rc, out, err = self.update([str(selected), str(n), "yes"])
+            self.assertEqual(rc, 0, out + err)
+            self.assertIn(str(self.project), out)
+            self.assertIn(str(self.local), out)
+            for path in (self.project, self.local):
+                expected = json.loads(before[path])
+                expected["routes"]["coder"]["models"].remove("gpt-6.1-sol")
+                self.assertEqual(self.read_json(path), expected)
+            rc, out, err = self.cli("fusion-status")
+            self.assertEqual(rc, 0, out + err)
+            self.assertIn("Advisory only", out)
+            self.local.unlink()
+            self.local.symlink_to(self.project)
+            rc, out, err = self.cli("fusion-status")
+            self.assertEqual(rc, 4, out + err)
+            self.assertIn("symlink", err)
+            self.assertNotIn("coder:", out)
+
+
+class TestFusionEvidence(LiveRefreshCase):
+    """Synthetic cached boards, not external model or pricing claims."""
+
+    TEST_POLICY = None
+
+    def test_cached_evidence_gates_and_price_provenance(self):
+        b, error = self.mod.load_benchmark_module()
+        self.assertIsNone(error)
+        self.markdown = self.live_prices(new=10, cheap=15)
+        self.markdown = b"\n".join(
+            line.replace(b"$10", b"$5") if line.startswith(("| " + TERRA + " |").encode()) else line
+            for line in self.markdown.splitlines())
+        self.seed_cache()
+        self.seed_docs()
+        project = json.loads((ROOT / "config" / "fusion-pools.json").read_text())
+        project["routes"]["coder"]["models"] = [SOL, NEW]
+        local = copy.deepcopy(project)
+        rows = ((SOL, "medium", "70%", "2026-11-05"),
+                (NEW, "medium", "80%", "2026-11-05"),
+                (TERRA, "medium", "85%", "2026-11-05"))
+
+        def seed_board(board_rows, terminal_rows=None, age=0):
+            Path(self.paths.benchmarks).unlink(missing_ok=True)
+            def fetch(url, timeout, cap, deadline):
+                if url == BOARD_PAGE + ".md":
+                    return board_fixture(board_rows)
+                if url == TERMINAL_BOARD_PAGE + ".md":
+                    return board_fixture(terminal_rows or board_rows, terminal=True)
+                pair = next(p for p in b.PAIRS if p["url"] == url)
+                return comparison_fixture(pair)
+            snapshot = self.pricing.load_official_pricing_context(now=NOW).get("snapshot")
+            self.mod.refresh_benchmarks(self.paths, NOW, self.pricing, False, True, snapshot)
+            b.refresh(self.paths.benchmarks, NOW - age, True, fetcher=fetch)
+
+        def coder_suggestions():
+            return [item for item in self.mod.fusion_suggestions(self.paths, project, local, NOW)[0]
+                    if item[:2] == ("coder", TERRA)]
+
+        seed_board(rows)
+        good = coder_suggestions()
+        self.assertEqual(len(good), 1, good)
+        for phrase in ("FrontierCode 2.0", "Terminal-Bench 4.1", "official rates", "reference", "medium"):
+            self.assertIn(phrase, good[0][2])
+        for case in ("unknown-date", "stale-date", "future-date", "wrong-effort", "stale-board",
+                     "unavailable", "unknown-effort", "missing-price", "stale-price", "future-price",
+                     "stale-capability", "future-capability", "terminal-regression", "unknown-reference"):
+            with self.subTest(case=case):
+                self.seed_cache()
+                self.config["available_models"]["models"] = list(self.ids)
+                self.config["verified_capabilities"]["models"][TERRA] = {
+                    "reasoning_levels": ["low", "medium", "high", "xhigh"]}
+                self.save_config()
+                local["routes"]["coder"]["models"] = [SOL, NEW]
+                changed_rows = list(rows)
+                age = 0
+                if case in ("unknown-date", "stale-date", "future-date", "wrong-effort"):
+                    model, effort, value, date = changed_rows[-1]
+                    date = {"unknown-date": "", "stale-date": "2020-01-01",
+                            "future-date": "2027-01-01"}.get(case, date)
+                    effort = "high" if case == "wrong-effort" else effort
+                    changed_rows[-1] = (model, effort, value, date)
+                elif case == "stale-board":
+                    age = 10 * DAY
+                elif case == "unavailable":
+                    self.config["available_models"]["models"].remove(TERRA)
+                    self.save_config()
+                elif case == "unknown-effort":
+                    del self.config["verified_capabilities"]["models"][TERRA]
+                    self.save_config()
+                elif case == "missing-price":
+                    self.seed_cache(markdown=b"\n".join(
+                        line for line in self.markdown.splitlines()
+                        if not line.startswith(("| " + TERRA + " |").encode())))
+                elif case in ("stale-price", "future-price"):
+                    self.seed_cache(age=10 * DAY if case == "stale-price" else -DAY)
+                elif case in ("stale-capability", "future-capability"):
+                    self.seed_docs({s["key"]: 10 * DAY if case == "stale-capability" else -DAY
+                                    for s in self.mod.CAPABILITY_SOURCES})
+                elif case == "unknown-reference":
+                    local["routes"]["coder"]["models"].append("fixture-unknown")
+                terminal = list(rows)
+                if case == "terminal-regression":
+                    terminal[-1] = (TERRA, "medium", "10%", "2026-11-05")
+                seed_board(changed_rows, terminal_rows=terminal, age=age)
+                self.assertEqual(coder_suggestions(), [])
+                self.seed_docs()
+        self.assertEqual(self.fetches, [])
+
+
+class TestFusionSourceBackedTransaction(LiveRefreshCase):
+    """Full cached-evidence flow with an automatically discovered fixture model."""
+
+    TEST_POLICY = None
+    FUTURE = "fixture-future"
+    SOURCE_SLUG = "unpredictable-source-v9"
+
+    def setUp(self):
+        with mock.patch.object(tempfile, "tempdir", os.path.realpath(tempfile.gettempdir())):
+            super().setUp()
+        self.checkout = self.home / "checkout"
+        TestFusionPools.make_checkout(self, self.checkout)
+        self.project = self.checkout / "config" / "fusion-pools.json"
+        self.local = Path(self.paths.state_dir) / "fusion-pools.json"
+        doc = self.read_json(self.project)
+        doc["routes"]["coder"]["models"] = [SOL]
+        self.write_json(self.project, doc)
+        self.write_json(self.local, doc)
+        self.config["pins"] = {"reviewer.stronger": {"model": "human-choice"}}
+        self.ids.append(self.FUTURE)
+        self.catalog["models"][self.FUTURE] = copy.deepcopy(self.catalog["models"][SOL])
+        self.catalog["models"][self.FUTURE]["display_name"] = self.FUTURE
+        self.save_catalog()
+        self.doc_facts[self.FUTURE] = copy.deepcopy(self.doc_facts[SOL])
+        self.config["available_models"]["models"].append(self.FUTURE)
+        self.config["verified_capabilities"]["models"][self.FUTURE] = {
+            "reasoning_levels": ["low", "medium", "high", "xhigh"]}
+        self.save_config()
+        self.markdown = self.live_prices(new=10, cheap=15)
+        self.markdown = b"\n".join(
+            line.replace(b"$10", b"$5") if line.startswith(("| " + self.FUTURE + " |").encode()) else line
+            for line in self.markdown.splitlines())
+        self.mapping = Path(self.paths.state_dir) / "benchmark-board-models.json"
+        self.seed_docs()
+        snapshot = self.seed_cache()
+        self.b, error = self.mod.load_benchmark_module()
+        self.assertIsNone(error)
+        rows = ((SOL, "medium", "70%", "2026-11-05"),
+                (self.FUTURE, "medium", "85%", "2026-11-05"))
+        with mock.patch.dict(BOARD_MODELS, {self.FUTURE: (self.FUTURE, self.SOURCE_SLUG, "OpenAI")}):
+            self.coding = board_fixture(rows)
+            self.terminal = board_fixture(rows, terminal=True)
+        self.board_pages = {BOARD_PAGE + ".md": self.coding, TERMINAL_BOARD_PAGE + ".md": self.terminal}
+        self.board_calls = []
+
+        def fetch(url, timeout, max_bytes):
+            self.board_calls.append(url)
+            if url in self.board_pages:
+                return self.board_pages[url]
+            pair = next(p for p in self.b.PAIRS if p["url"] == url)
+            return comparison_fixture(pair)
+
+        self.mod.BENCHMARK_FETCHER = fetch
+        self.mod.refresh_benchmarks(self.paths, NOW, self.pricing, True, False, snapshot)
+        self.assertEqual(set(self.board_calls), set(APPROVED_BENCHMARK_URLS))
+        self.assertFalse(self.mapping.exists(), "automatic discovery needs no user mapping")
+
+    def snapshots(self):
+        paths = (self.project, self.local, Path(self.paths.settings), Path(self.paths.user_config),
+                 Path(self.paths.instructions), Path(self.paths.effective), Path(self.paths.state))
+        return {p: p.read_bytes() if p.exists() else None for p in paths}
+
+    def suggestions(self):
+        return self.mod.fusion_suggestions(
+            self.paths, self.read_json(self.project), self.read_json(self.local), NOW)[0]
+
+    def candidate_number(self):
+        suggestions = self.suggestions()
+        numbers = [i for i, item in enumerate(suggestions, 1)
+                   if item[:2] == ("coder", self.FUTURE)]
+        self.assertEqual(len(numbers), 1, suggestions)
+        return numbers[0]
+
+    def update_real(self, answers):
+        class Inputs(TerminalInput):
+            def __init__(self, values):
+                super().__init__()
+                self.values = iter(values)
+
+            def readline(self, *args):
+                value = next(self.values, "")
+                return (value() if callable(value) else value) + "\n"
+
+        with mock.patch.object(self.mod.sys, "stdin", Inputs(answers)), \
+                mock.patch.object(self.mod.time, "time", return_value=NOW):
+            return self.cli("fusion-update")
+
+    def test_future_model_is_discovered_from_both_boards_without_a_mapping(self):
+        self.assertFalse(self.mapping.exists())
+        self.assertNotEqual(self.SOURCE_SLUG, self.FUTURE)
+        ctx = self.mod.build_context(self.paths, NOW)
+        expected = [self.FUTURE, self.FUTURE, self.SOURCE_SLUG, "OpenAI"]
+        for board in ctx["benchmarks"]["boards"].values():
+            self.assertEqual(board["status"], "fresh")
+            self.assertIn(expected, board["record"]["discovered_models"])
+            self.assertEqual(board["record"]["results"][self.FUTURE]["medium"]["value"], 85.0)
+        self.assertTrue(self.b.matching_board_identities(ctx["benchmarks"], (SOL, self.FUTURE)))
+        self.candidate_number()
+        self.assertFalse(self.mapping.exists())
+
+    def test_real_discovered_candidate_confirmation_exact_diffs_and_single_reference(self):
+        n = self.candidate_number()
+        before = self.snapshots()
+
+        def confirm():
+            self.assertEqual(self.snapshots(), before)
+            return "yes"
+
+        rc, out, err = self.update_real([str(self.checkout), str(n), confirm])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn(f"{n:3}. add coder / {self.FUTURE}", out)
+        for phrase in ("FrontierCode 2.0", "Terminal-Bench 4.1", "official rates",
+                       "reference " + SOL, "effort medium", "not enforced"):
+            self.assertIn(phrase, out)
+        for path in (self.project, self.local):
+            expected = json.loads(before[path])
+            expected["routes"]["coder"]["models"].append(self.FUTURE)
+            self.assertEqual(self.read_json(path), expected)
+            expected_text = json.dumps(expected, indent=2, ensure_ascii=False) + "\n"
+            diff = "".join(difflib.unified_diff(
+                before[path].decode().splitlines(True), expected_text.splitlines(True),
+                fromfile=str(path), tofile=str(path)))
+            self.assertIn(diff, out)
+        for path in before:
+            if path not in (self.project, self.local):
+                self.assertEqual(self.snapshots()[path], before[path])
+        self.assertEqual(set(self.board_calls), set(APPROVED_BENCHMARK_URLS))
+
+    def test_actual_evidence_becoming_stale_or_future_before_confirmation_refuses(self):
+        for evidence in ("price-stale", "price-future", "benchmark-stale", "benchmark-future"):
+            with self.subTest(evidence=evidence):
+                self.seed_cache()
+                original_board = Path(self.paths.benchmarks).read_bytes()
+                before = self.snapshots()
+                n = self.candidate_number()
+
+                def change_evidence():
+                    age = 10 * DAY if evidence.endswith("stale") else -DAY
+                    if evidence.startswith("price"):
+                        self.seed_cache(age=age)
+                    else:
+                        cache = self.read_json(self.paths.benchmarks)
+                        for record in cache["records"].values():
+                            record["fetched_epoch"] = NOW - age
+                            record["fetched_at"] = self.mod.now_iso(NOW - age)
+                        self.write_json(self.paths.benchmarks, cache)
+                    return "yes"
+
+                try:
+                    rc, out, err = self.update_real([str(self.checkout), str(n), change_evidence])
+                    self.assertEqual(rc, 4, out + err)
+                    self.assertIn("evidence changed since preview", err)
+                    self.assertEqual(self.snapshots(), before)
+                    self.assertFalse((Path(self.paths.state_dir) / "fusion-pools-journal.json").exists())
+                finally:
+                    self.write(self.paths.benchmarks, original_board)
+
+    def test_promotional_price_expiry_and_conditions_gate_candidate_and_reference(self):
+        cases = (
+            ("Discount pricing until 2026-12-01", True),
+            ("Discount pricing until 2026-11-15", False),
+            ("Discount pricing until 2026-11-16", False),
+            ("50% off until 2026-12-01", True),
+            ("50% off until 2026-11-15", False),
+            ("50% off until someday", False),
+            ("50% off until 2026-13-01", False),
+            ("50% off", False),
+            ("Promotional pricing", False),
+            ("Discount pricing until 2026-12-01 subject to eligibility", False),
+            ("Discount pricing starting 2026-12-01 until 2027-01-01", False),
+            ("Special rates for enterprise accounts only", False),
+            ("Standard pricing", True),
+            ("Standard pricing.", True),
+        )
+        for model in (SOL, self.FUTURE):
+            for note, offered in cases:
+                with self.subTest(model=model, note=note):
+                    source = self.markdown.replace(
+                        ("| " + model + " |").encode(), ("| " + model + "[^promo] |").encode())
+                    source += ("\n\n[^promo]: " + note + "\n").encode()
+                    snapshot = self.seed_cache(markdown=source)
+                    self.assertEqual(snapshot["models"][model]["notes"], [note])
+                    found = any(item[:2] == ("coder", self.FUTURE) for item in self.suggestions())
+                    self.assertEqual(found, offered)
+
+    def test_future_promotions_with_unverified_eligibility_are_not_suggested(self):
+        cases = (
+            ("Discount pricing until 2026-12-31", None, True),
+            ("Discount pricing until 2026-12-31 for enterprise accounts only", None, False),
+            ("50% off until 2026-12-31 for new subscribers", None, False),
+            ("Discount pricing until 2026-12-31", "Available for enterprise accounts only.", False),
+        )
+        for model in (SOL, self.FUTURE):
+            for note, condition, offered in cases:
+                with self.subTest(model=model, note=note, condition=condition):
+                    refs = "[^promo][^condition]" if condition else "[^promo]"
+                    source = self.markdown.replace(
+                        ("| " + model + " |").encode(), ("| " + model + refs + " |").encode())
+                    source += ("\n\n[^promo]: " + note + "\n").encode()
+                    if condition:
+                        source += ("[^condition]: " + condition + "\n").encode()
+                    snapshot = self.seed_cache(markdown=source)
+                    self.assertEqual(snapshot["models"][model]["notes"],
+                                     [note] + ([condition] if condition else []))
+                    before = self.snapshots()
+                    self.assertEqual(any(item[:2] == ("coder", self.FUTURE)
+                                         for item in self.suggestions()), offered)
+                    self.assertEqual(self.snapshots(), before)
+
+    def test_regular_p_does_not_count_uncorroborated_board_identity(self):
+        # Equal official prices leave the discovered model's benchmark as
+        # the only reason to draft it; the fixture is not a quality claim.
+        self.markdown = b"\n".join(
+            line.replace(b"$5", b"$10") if line.startswith(("| " + self.FUTURE + " |").encode()) else line
+            for line in self.markdown.splitlines())
+        self.seed_cache()
+        before = self.snapshots()
+        ctx = self.mod.build_context(self.paths, NOW)
+        comparison = self.mod.benchmark_comparison(ctx, SOL, self.FUTURE, "medium", "medium", "coder")
+        self.assertEqual(comparison["verdict"], "favours")
+        self.assertTrue(comparison["counted"])
+        rc, out, err = self.cli("propose", "--review", "--draft", "--offline")
+        self.assertEqual(rc, 0, out + err)
+        doc = self.read_json(self.paths.proposal)
+        row = next(item for item in doc["draft"]["rows"] if item["route"] == "coder")
+        self.assertEqual((row["decision"], row["basis"], row["values"]["model"]),
+                         ("open", "benchmark", self.FUTURE))
+        self.assertEqual(self.snapshots(), before)
+
+        self.board_pages[TERMINAL_BOARD_PAGE + ".md"] = self.terminal.replace(
+            self.SOURCE_SLUG.encode(), b"conflicting-source-slug")
+        Path(self.paths.benchmarks).unlink()
+        self.mod.refresh_benchmarks(self.paths, NOW, self.pricing, True, False, self.seed_cache())
+        ctx = self.mod.build_context(self.paths, NOW)
+        for current, candidate in ((SOL, self.FUTURE), (self.FUTURE, SOL)):
+            comparison = self.mod.benchmark_comparison(ctx, current, candidate, "medium", "medium", "coder")
+            self.assertEqual(comparison["counted"], [])
+            self.assertEqual((comparison["higher"], comparison["lower"]), (0, 0))
+            self.assertTrue(comparison["conflicts"], comparison)
+        Path(self.paths.proposal).unlink(missing_ok=True)
+        rc, out, err = self.cli("propose", "--review", "--draft", "--offline")
+        self.assertIn(rc, (0, 3), out + err)
+        if Path(self.paths.proposal).exists():
+            doc = self.read_json(self.paths.proposal)
+            row = next(item for item in doc["draft"]["rows"] if item["route"] == "coder")
+            self.assertFalse(row["basis"] == "benchmark" and row["values"]["model"] == self.FUTURE, row)
+        self.assertEqual(self.snapshots(), before)
+
+    def test_fusion_refuses_when_nonwinning_pool_reference_has_conflicting_slugs(self):
+        for path in (self.project, self.local):
+            doc = self.read_json(path)
+            doc["routes"]["coder"]["models"] = [SOL, self.FUTURE]
+            self.write_json(path, doc)
+        self.markdown = b"\n".join(
+            line.replace(b"$5", b"$10") if line.startswith(("| " + self.FUTURE + " |").encode())
+            else line.replace(b"$10", b"$5") if line.startswith(("| " + TERRA + " |").encode())
+            else line for line in self.markdown.splitlines())
+        rows = ((SOL, "medium", "80%", "2026-11-05"),
+                (self.FUTURE, "medium", "70%", "2026-11-05"),
+                (TERRA, "medium", "85%", "2026-11-05"))
+        with mock.patch.dict(BOARD_MODELS, {self.FUTURE: (self.FUTURE, self.SOURCE_SLUG, "OpenAI")}):
+            coding = board_fixture(rows)
+            terminal = board_fixture(rows, terminal=True)
+        self.board_pages = {BOARD_PAGE + ".md": coding, TERMINAL_BOARD_PAGE + ".md": terminal}
+        Path(self.paths.benchmarks).unlink()
+        self.mod.refresh_benchmarks(self.paths, NOW, self.pricing, True, False, self.seed_cache())
+        before = self.snapshots()
+        matches = [item for item in self.suggestions() if item[:2] == ("coder", TERRA)]
+        self.assertEqual(len(matches), 1, matches)
+        self.assertIn("reference " + SOL, matches[0][2])
+        rc, out, err = self.update_real([str(self.checkout), ""])
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("add coder / " + TERRA, out)
+        self.assertEqual(self.snapshots(), before)
+
+        self.board_pages[TERMINAL_BOARD_PAGE + ".md"] = terminal.replace(
+            self.SOURCE_SLUG.encode(), b"conflicting-source-slug")
+        Path(self.paths.benchmarks).unlink()
+        self.mod.refresh_benchmarks(self.paths, NOW, self.pricing, True, False, self.seed_cache())
+        self.assertFalse(any(item[:2] == ("coder", TERRA) for item in self.suggestions()))
+        rc, out, err = self.update_real([str(self.checkout), ""])
+        self.assertEqual(rc, 3, out + err)
+        self.assertNotIn("add coder / " + TERRA, out)
+        self.assertEqual(self.snapshots(), before)
+
+    def test_ambiguous_leaderboard_identities_never_authorize_addition(self):
+        self.candidate_number()
+        future_line = next(line for line in self.coding.splitlines(keepends=True)
+                           if self.SOURCE_SLUG.encode() in line)
+        slug = self.SOURCE_SLUG.encode()
+        for case in ("different-slugs-same-name", "same-slug-different-name", "wrong-provider",
+                     "wrong-name-case", "duplicate-row", "cross-board-slug-mismatch"):
+            with self.subTest(case=case):
+                coding, terminal = self.coding, self.terminal
+                if case == "different-slugs-same-name":
+                    coding += future_line.replace(slug, b"another-future-slug")
+                elif case == "same-slug-different-name":
+                    coding += future_line.replace(b"[fixture-future](", b"[Different Model](")
+                elif case == "wrong-provider":
+                    coding += future_line.replace(b"OpenAI |", b"Other Provider |")
+                elif case == "wrong-name-case":
+                    coding = coding.replace(future_line, future_line.replace(
+                        b"[fixture-future](", b"[Fixture-future]("))
+                elif case == "duplicate-row":
+                    coding += future_line
+                else:
+                    terminal = terminal.replace(slug, b"another-future-slug")
+                self.board_pages = {BOARD_PAGE + ".md": coding, TERMINAL_BOARD_PAGE + ".md": terminal}
+                Path(self.paths.benchmarks).unlink()
+                before = self.snapshots()
+                self.mod.refresh_benchmarks(self.paths, NOW, self.pricing, True, False, self.seed_cache())
+                self.assertFalse(any(item[:2] == ("coder", self.FUTURE) for item in self.suggestions()))
+                self.assertEqual(self.snapshots(), before)
+                self.assertFalse(self.mapping.exists())
+                self.assertEqual(set(self.board_calls), set(APPROVED_BENCHMARK_URLS))
 
 
 if __name__ == "__main__":

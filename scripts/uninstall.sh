@@ -32,12 +32,14 @@
 #     purge engine copilot_quarantine_purge.py is removed with the tools.
 #   - Subagent model-refresh state (~/.copilot/model-refresh: confirmed
 #     overrides, your user-config.json pins/availability list, backups, the
-#     cached official capability and third-party comparison evidence) and
+#     cached official capability and third-party comparison evidence,
+#     advisory Fusion pools, Fusion backups and any Fusion journal) and
 #     what an applied refresh wrote outside it (the /subagents values in
 #     ~/.copilot/settings.json and the generated
 #     ~/.copilot/instructions/copilot-toolkit-model-routing.instructions.md).
 #     Run `copilot-model-refresh.py reset --yes` BEFORE uninstalling to
 #     remove the tool's own overrides safely (your own pins are kept).
+#     Recover an interrupted Fusion transaction before removing the helper.
 #   - Per-launch session reports (~/.copilot/session-reports or
 #     $COPILOT_SESSION_REPORTS_DIR), including each launch's private raw/
 #     folder (Copilot usage files).

@@ -20,6 +20,9 @@ What it does
   HTTP 200 with a text/markdown (or text/plain) body is accepted, each
   request has a timeout, all requests share one deadline, and the body
   size is capped.
+- Leaderboard identities may also be matched automatically against the
+  official pricing snapshot, with exact unique names and developers. Slugs
+  come from the leaderboard itself, never from a guessed model name.
 - Parsing: one strict, versioned stdlib parser per provider page layout.
   It verifies the page identity (canonical URL, title naming exactly the
   two expected models, column headers), reads the publisher's
@@ -28,7 +31,8 @@ What it does
   unknown layouts become UNKNOWN (never guessed). Reasoning effort is
   recorded only where the page states it per column; otherwise it is
   unknown. Remote free text is never stored or displayed: labels come
-  from the allowlist below, names from the registry, values are numbers.
+  from the allowlist, names from official identities, and only bounded
+  leaderboard slugs, dates and numeric values are retained.
 - Cache: <COPILOT_HOME>/model-refresh/benchmark-evidence.json, reused for
   5 minutes, "fresh" for 24 hours (local policy); older copies are shown as
   stale reference only and never used to offer anything. "Fresh" is about
@@ -39,7 +43,7 @@ What it does
   never refreshed, never counted): shown for its model pair with its
   publication date, age, evaluator and whether it is vendor-reported.
 
-Counting policy (BENCHMARK_POLICY_VERSION 2; see comparison()): a result
+Counting policy (BENCHMARK_POLICY_VERSION 3; see comparison()): a result
 can make an option visible ("benchmark" basis) only when it is a named
 benchmark (never an aggregator composite) RELEVANT to the route's role
 (FAMILIES), from a FRESH copy, comparable (both values, same row, not
@@ -52,7 +56,8 @@ favoured only when at least one counted run is higher for it and none is
 lower; anything else is shown (mixed/adverse), never hidden.
 
 Limits (shown to the user)
-- Coverage is limited to the reviewed pairs below — NOT comprehensive.
+- Coverage is limited to the reviewed pairs and exactly matched leaderboard
+  identities — NOT comprehensive.
 - Aggregators may republish the same underlying runs, so two sources
   agreeing is not independent confirmation; neither is "primary".
 - Scores are not about your account, plan, organization policy, harness or
@@ -82,11 +87,13 @@ PARSER_VERSION = 1
 # 2: malformed rows naming a registered model poison the slot(s) they name.
 # 3: the table runs to the first blank line/heading; rows missing a "|"
 #    delimiter are malformed rows, not the end of the table.
-BOARD_PARSER_VERSION = 3
+# 4: discover exact official identities from the rows and retain their slugs.
+BOARD_PARSER_VERSION = 4
 # 1 = any fresh comparable metric (any role, composites included) at stated
 # equal efforts; 2 = role-relevant named benchmarks only, result dated
-# <= RESULT_MAX_AGE_DAYS, one vote per underlying run, none contrary.
-BENCHMARK_POLICY_VERSION = 2
+# <= RESULT_MAX_AGE_DAYS, one vote per underlying run, none contrary;
+# 3 = discovered identities must agree on both fresh leaderboards.
+BENCHMARK_POLICY_VERSION = 3
 RESULT_MAX_AGE_DAYS = 90
 CACHE_FILENAME = "benchmark-evidence.json"
 MIN_INTERVAL_SECONDS = 300          # reuse a copy fetched < 5 min ago
@@ -222,8 +229,8 @@ METRIC_EVALS = {
 # Reviewed benchmark leaderboard pages: every row names the model, the
 # reasoning effort it was run at and the date the result was published, so
 # a route's EXACT levels can be matched. `models`: (GitHub Copilot model ID,
-# display name, page slug, developer) — only these rows are ever read (the
-# same model identities as the reviewed comparison pages above).
+# display name, page slug, developer). Additional exact official identities
+# can be discovered on each fixed page without changing these entries.
 BOARDS = (
     {"id": "benchleader-board:aa-frontiercode-2.0", "provider": "benchleader",
      "url": "https://www.benchleader.com/benchmarks/aa_frontiercode_20.md",
@@ -269,6 +276,26 @@ BOARD_BY_ID = {b["id"]: b for b in BOARDS}
 SOURCES = tuple(PAIRS) + tuple(BOARDS)
 SOURCE_BY_ID = {s["id"]: s for s in SOURCES}
 ALLOWED_URLS = frozenset(s["url"] for s in SOURCES)
+BOARD_CANDIDATES = ()
+
+
+def configure_board_candidates(identities):
+    """Set unique official (id, name, developer) identities, never scores."""
+    global BOARD_CANDIDATES
+    counts = {}
+    for _mid, name, _developer in identities:
+        counts[name.casefold()] = counts.get(name.casefold(), 0) + 1
+    existing_ids = {m[0] for b in BOARDS for m in b["models"]}
+    existing_names = {m[1].casefold() for b in BOARDS for m in b["models"]}
+    candidates = []
+    for mid, name, developer in identities:
+        if (mid in existing_ids or name.casefold() in existing_names or counts[name.casefold()] != 1
+                or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,99}", mid)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .()_-]{0,79}", name)
+                or not re.fullmatch(r"[A-Za-z][A-Za-z ]{0,40}", developer)):
+            continue
+        candidates.append((mid, name, developer))
+    BOARD_CANDIDATES = tuple(sorted(candidates))
 
 # Bundled, reviewed CITATIONS (never fetched, never refreshed, NEVER counted):
 # shown next to their exact model pair for context, with their publication
@@ -307,6 +334,7 @@ def registry_digest():
                           "models": [list(m) for m in p["models"]]} for p in PAIRS],
                "boards": [{k: (list(map(list, v)) if k == "models" else (list(v) if isinstance(v, tuple) else v))
                            for k, v in sorted(b.items())} for b in BOARDS],
+               "board_candidates": [list(m) for m in BOARD_CANDIDATES],
                "families": {k: {"measures": v["measures"], "roles": list(v["roles"])}
                             for k, v in sorted(FAMILIES.items())},
                "metric_evals": sorted([list(k) + list(v) for k, v in METRIC_EVALS.items()], key=str),
@@ -856,6 +884,63 @@ _BOARD_MODEL_RE = re.compile(
 _BOARD_MAX_ROWS = 400
 
 
+def _discover_board_models(board, body, raw_body, header):
+    """Match unique official names/developers; take slugs only from rows."""
+    by_name = {name.casefold(): (mid, name, dev) for mid, name, dev in BOARD_CANDIDATES}
+    found, ambiguous, source_slugs, invalid_slugs = {}, set(), {}, set()
+    rows = 0
+    for i in range(header + 1, len(body)):
+        if len(raw_body[i]) > MAX_LINE_CHARS:
+            raise BenchmarkError("unrecognized layout (over-long leaderboard row)")
+        line = body[i].strip()
+        if not line or _heading(line):
+            break
+        raw = [c.strip() for c in line[1:-1].split("|")] if line.startswith("|") and line.endswith("|") else None
+        if i == header + 1 and raw is not None and _is_separator(raw):
+            continue
+        rows += 1
+        if rows > _BOARD_MAX_ROWS:
+            raise BenchmarkError("unrecognized layout (too many leaderboard rows)")
+        cell = raw[1][:600] if raw is not None and len(raw) == 5 else ""
+        match = _BOARD_MODEL_RE.match(cell) if cell else None
+        linked = set(re.findall(r"/models/([a-z0-9-]{1,80})(?=[#)])", line))
+        if (linked and (match is None or match.group(2) != match.group(5)
+                        or match.group(3) != match.group(6) or match.group(3) not in EFFORTS
+                        or match.group(4) != ("no reasoning" if match.group(3) == "none" else match.group(3))
+                        or linked != {match.group(2)})):
+            invalid_slugs.update(linked)
+        if match and match.group(2) == match.group(5):
+            source_slugs.setdefault(match.group(2), set()).add((match.group(1), match.group(7)))
+        names = {name.casefold() for name in re.findall(r"\[([^\[\]]{1,80})\]\(", line)}
+        mentioned = names & by_name.keys()
+        if not mentioned:
+            continue
+        for key in mentioned:
+            mid, name, dev = by_name[key]
+            if (len(mentioned) != 1 or match is None or match.group(1) != name or match.group(7) != dev
+                    or match.group(2) != match.group(5) or match.group(3) != match.group(6)
+                    or match.group(3) not in EFFORTS
+                    or match.group(4) != ("no reasoning" if match.group(3) == "none" else match.group(3))):
+                ambiguous.add(mid)
+            else:
+                found.setdefault(mid, set()).add(match.group(2))
+    reserved = {slug for _mid, _name, slug, _dev in board["models"]}
+    slug_owners = {}
+    for mid, slugs in found.items():
+        for slug in slugs:
+            slug_owners.setdefault(slug, set()).add(mid)
+    extra = []
+    for mid, name, dev in BOARD_CANDIDATES:
+        slugs = found.get(mid, set())
+        if mid in ambiguous or len(slugs) != 1:
+            continue
+        slug = next(iter(slugs))
+        if (slug not in reserved and slug not in invalid_slugs and len(slug_owners[slug]) == 1
+                and source_slugs.get(slug) == {(name, dev)}):
+            extra.append((mid, name, slug, dev))
+    return extra
+
+
 def _parse_board(board, text):
     """A reviewed BenchLeader leaderboard page: identity (canonical URL,
     exact title, exact publisher line), the 'Data as of' date and, for the
@@ -891,11 +976,13 @@ def _parse_board(board, text):
         if m:
             updated = _date_from(m.group(1), m.group(2), m.group(3))
             break
-    by_slug = {slug: (mid, name, dev) for mid, name, slug, dev in board["models"]}
     results, notes = {}, []
     header_at = [i for i, ln in enumerate(body) if _row(ln) == ["#", "Model", "Score", "Index", "Published"]]
     if len(header_at) != 1:
         raise BenchmarkError("unrecognized layout (leaderboard table header)")
+    raw_body = text.splitlines()[end + 1:]
+    discovered = _discover_board_models(board, body, raw_body, header_at[0])
+    by_slug = {slug: (mid, name, dev) for mid, name, slug, dev in tuple(board["models"]) + tuple(discovered)}
     rows = 0
     parsed = []                     # (model, effort, value, date) of well-formed rows
     seen = {}                       # (model, effort) -> rows naming it (well-formed or not)
@@ -906,7 +993,6 @@ def _parse_board(board, text):
     # and/or trailing "|" is a MALFORMED row (it never ends the table early,
     # so a well-formed row elsewhere cannot hide a conflicting duplicate).
     # Text after the blank line is outside the table and never read here.
-    raw_body = text.splitlines()[end + 1:]
     for i in range(header_at[0] + 1, len(body)):
         if len(raw_body[i]) > MAX_LINE_CHARS:
             # _lines() blanks over-long lines; inside the table that would
@@ -979,7 +1065,8 @@ def _parse_board(board, text):
                      "unknown" % (mid, mid))
     if not any(v["value"] is not None for slot in results.values() for v in slot.values()):
         raise BenchmarkError("no result for any reviewed model was found")
-    return {"updated_on": updated, "results": results, "notes": notes, "layout": board["layout"]}
+    return {"updated_on": updated, "results": results, "notes": notes, "layout": board["layout"],
+            "discovered_models": discovered}
 
 
 def parse_board(board, raw):
@@ -1016,7 +1103,7 @@ def _valid_number(v):
 
 def _validate_board_record(board, rec):
     keys = {"url", "page", "fetched_at", "fetched_epoch", "content_sha256", "parser_version", "layout",
-            "updated_on", "results", "notes"}
+            "updated_on", "results", "notes", "discovered_models"}
     if not isinstance(rec, dict) or set(rec) != keys:
         raise BenchmarkError("record fields")
     if rec["url"] != board["url"] or rec["page"] != board["page"] or rec["parser_version"] != BOARD_PARSER_VERSION:
@@ -1025,6 +1112,21 @@ def _validate_board_record(board, rec):
         raise BenchmarkError("record layout")
     _validate_provenance(rec)
     allowed = {m[0] for m in board["models"]}
+    slugs = {m[2] for m in board["models"]}
+    candidates = {mid: (name, dev) for mid, name, dev in BOARD_CANDIDATES}
+    discovered = rec["discovered_models"]
+    if not isinstance(discovered, list) or len(discovered) > _BOARD_MAX_ROWS:
+        raise BenchmarkError("record discovered identities")
+    for model in discovered:
+        if (not isinstance(model, list) or len(model) != 4
+                or not all(isinstance(v, str) for v in model)):
+            raise BenchmarkError("record discovered identity")
+        mid, name, slug, dev = model
+        if (mid in allowed or candidates.get(mid) != (name, dev) or slug in slugs
+                or not re.fullmatch(r"[a-z0-9-]{1,80}", slug)):
+            raise BenchmarkError("record discovered identity")
+        allowed.add(mid)
+        slugs.add(slug)
     if not isinstance(rec["results"], dict) or not set(rec["results"]) <= allowed:
         raise BenchmarkError("record results")
     for slot in rec["results"].values():
@@ -1231,6 +1333,7 @@ def refresh(path, now, fetch, disabled_reason=None, fetcher=None):
                    "notes": [safe_text(n, 300) for n in parsed["notes"][:50]]}
             if is_board:
                 new["results"] = parsed["results"]
+                new["discovered_models"] = parsed["discovered_models"]
             else:
                 new["efforts"], new["metrics"] = parsed["efforts"], parsed["metrics"]
             cache["records"][pid] = validate_record(pid, json.loads(json.dumps(new)))
@@ -1397,7 +1500,7 @@ def _pair_entry(st, current, candidate, current_effort, candidate_effort, route)
 
 def _board_entry(st, current, candidate, current_effort, candidate_effort, route):
     board, rec = st["board"], st["record"]
-    ids = {m[0] for m in board["models"]}
+    ids = {m[0] for m in board["models"]} | {m[0] for m in rec["discovered_models"]}
     if current not in ids or candidate not in ids or current_effort not in EFFORTS or candidate_effort not in EFFORTS:
         return None
     cur = rec["results"].get(current, {}).get(current_effort)
@@ -1432,6 +1535,26 @@ def _board_entry(st, current, candidate, current_effort, candidate_effort, route
             "requested_efforts": {current: current_effort, candidate: candidate_effort},
             "metrics": [metric], "setup_matches": comparable, "setup": board["setup"], "evaluator": board["evaluator"],
             "reference_only": board.get("reference_only", False)}
+
+
+def matching_board_identities(bctx, models):
+    """Both fresh fixed boards must identify each model by the same source slug."""
+    boards = bctx.get("boards") or {}
+    ids = ("benchleader-board:aa-frontiercode-2.0", "benchleader-board:aa-terminal-bench-4.1")
+    entries = [boards.get(key) for key in ids]
+    if any(not entry or entry["status"] != "fresh" or entry["record"] is None for entry in entries):
+        return False
+    for mid in models:
+        identities = []
+        for entry in entries:
+            all_models = list(entry["board"]["models"]) + entry["record"]["discovered_models"]
+            matching = [tuple(m) for m in all_models if m[0] == mid]
+            if len(matching) != 1:
+                return False
+            identities.append(matching[0])
+        if identities[0] != identities[1]:
+            return False
+    return True
 
 
 def _count(entry, x, today):
@@ -1516,8 +1639,21 @@ def comparison(bctx, current, candidate, current_effort=None, candidate_effort=N
         entry = _board_entry(st, current, candidate, current_effort, candidate_effort, route)
         if entry is not None:
             entries.append(entry)
+    discovered_ids = {mid for mid, _name, _dev in BOARD_CANDIDATES}
+    discovered_pair = want & discovered_ids
+    identity_problem = bool(discovered_pair) and not matching_board_identities(bctx, discovered_pair)
+    if identity_problem:
+        out["conflicts"].append("leaderboard model identity is ambiguous or not corroborated")
     for entry in entries:
         for x in entry["metrics"]:
+            if identity_problem:
+                # This applies to every source and every consumer, not just
+                # Fusion's terminal-board check: a score for an ambiguous
+                # identity must not authorize or veto a routing decision.
+                x["comparable"] = False
+                x["why_not"] = "leaderboard model identity is ambiguous or not corroborated"
+                x["observed"] = {"current": None, "candidate": None}
+                entry["setup_matches"] = False
             x["not_counted"] = _count(entry, x, day)
             x["counted"] = x["not_counted"] is None
         out["fresh" if entry["status"] == "fresh" else "stale"].append(entry)

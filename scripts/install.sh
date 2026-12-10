@@ -51,6 +51,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MODE="symlink"
 DRY_RUN=false
 BIN_PREFIX="$HOME/.local/bin"
+FUSION_COPILOT_HOME="${COPILOT_HOME:-$HOME/.copilot}"
 COPILOT_HOME="$HOME/.copilot"
 
 STATE_DIR="$HOME/.copilot-cli-toolkit"
@@ -102,6 +103,15 @@ done
 # absolute.
 if [[ "$BIN_PREFIX" != /* ]]; then
   BIN_PREFIX="$(pwd)/$BIN_PREFIX"
+fi
+
+# Validate the Fusion seed before any install changes, including creation of
+# the install lock directory. This is read-only and also runs for dry runs.
+command -v python3 >/dev/null 2>&1 || { echo "Error: python3 is required for Fusion preflight; nothing was changed." >&2; exit 1; }
+if ! COPILOT_HOME="$FUSION_COPILOT_HOME" python3 "$REPO_ROOT/bin/copilot-model-refresh.py" fusion-seed \
+    --source "$REPO_ROOT/config/fusion-pools.json" --preflight; then
+  echo "Error: Fusion seed preflight failed; nothing was changed." >&2
+  exit 1
 fi
 
 # Exclusive install/uninstall lock, shared with scripts/toolkit_uninstall.py.
@@ -688,6 +698,19 @@ install_one "$REPO_ROOT/config/agent-routing.yaml" "$COPILOT_HOME/agent-routing.
 log ""
 log "${BOLD}Model role catalog${RESET} -> $COPILOT_HOME/model-role-catalog.json"
 install_one "$REPO_ROOT/config/model-role-catalog.json" "$COPILOT_HOME/model-role-catalog.json"
+
+# Advisory Fusion pools are personal after the initial copy, even for
+# symlink installations. Never replace an existing pool on an upgrade.
+log ""
+log "${BOLD}Advisory Fusion pools${RESET} -> $FUSION_COPILOT_HOME/model-refresh/fusion-pools.json"
+if $DRY_RUN; then
+  run_note "seed $FUSION_COPILOT_HOME/model-refresh/fusion-pools.json from $REPO_ROOT/config/fusion-pools.json if absent"
+else
+  toolkit_lock_check
+  COPILOT_HOME="$FUSION_COPILOT_HOME" python3 "$REPO_ROOT/bin/copilot-model-refresh.py" fusion-seed \
+    --source "$REPO_ROOT/config/fusion-pools.json" \
+    || stop_install "could not safely seed the advisory Fusion pools"
+fi
 
 # --- Legacy data migration ---
 # Force any pre-2.0 ~/.copilot/jira-reports data (and its edited pricing

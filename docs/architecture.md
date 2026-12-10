@@ -531,25 +531,24 @@ exhausted with code unchecked, work stops for escalation. The
 correctness review of tester-authored code.
 
 The bounded flow is: `discovery` (read-only, broad/unfamiliar context
-only; `gpt-6-luna`, low effort, long context) and `planner`
+only; Auto, low effort, long context) and `planner`
 (ambiguity/design only, consumes discovery's output
 instead of re-exploring) feed exactly one implementer per batch — the
 three are alternatives, never sequential stages: `coder` (routine
-CRUD/UI/standard logic; `gpt-6.1-sol`, medium), `intermediate-coder`
+CRUD/UI/standard logic; Auto, medium), `intermediate-coder`
 (bounded, moderately complex multi-file changes following established
-patterns and bounded async/state handling; `gpt-6.2-sol`, high, default
+patterns and bounded async/state handling; `auto`, high, default
 context) or `senior-coder` (multi-file architecture, async state,
 schema/data-model changes, deep structural bugs, new services, security-
-or data-integrity-sensitive work and escalations; `claude-opus-5.5`, high,
+or data-integrity-sensitive work and escalations; Auto, high,
 long context). All three write and fix production code only; an
 implementer that finds its batch needs another lane hands the current
 diff over (`coder` → `intermediate-coder`/`senior-coder`,
 `intermediate-coder` → `senior-coder`) instead of a second stage running.
-`reviewer` uses Sonnet 5.5 high/long-context by default for routine code
-changes (including intermediate-coder changes on tasks that are not
-complex/high-risk) and Opus 5.5 high/long-context for
-senior-coder-authored, complex/high-risk, or unknown-implementation-model
-changes. It does one comprehensive pass,
+Both `reviewer` routes ship with Auto, high effort and long context.
+The stronger route applies to senior-coder-authored, complex/high-risk,
+or unknown-implementation-model changes; existing user overrides can
+distinguish the routes. It does one comprehensive pass,
 then at most 3 focused verification rounds checking prior findings,
 regressions, and any newly changed tester-authored code, all within the
 same four-invocation total — never a second broad review or budget reset —
@@ -748,7 +747,7 @@ layers confirmed local overrides on top of them.
 - **Decision.** Proposals require a pricing snapshot under 24h old and an
   unexpired catalog (or, when it has expired, fresh live evidence for every
   parsed section; per model, catalog-based facts still fail closed). A
-  candidate must match the route baseline's official
+  candidate must match the route reference model's official
   task area with an equal-or-higher Category (or a dated route override),
   support configurable reasoning and, for `long_context` routes, the 1M
   window, be listed as included for Copilot CLI, still show its catalogued
@@ -760,7 +759,11 @@ layers confirmed local overrides on top of them.
   and be ≥ 10% cheaper on a disclosed blended mix (15% input, 75% cached,
   5% cache write, 5% output) of the Default-tier rates and, for
   `long_context` routes, of the above-threshold tier rates too. An unpriced
-  current model (shipped baseline or override) is always kept, and an
+  current model (shipped baseline or override) is always kept for automatic
+  cost-led decisions. Auto uses fixed role-specific reference models for
+  the capability gate, not as the selected model or its price; eligible
+  alternatives are available for explicit selection without a savings
+  comparison. An
   existing managed override whose evidence is unavailable or stale is kept
   with the reason, never reverted or re-selected; returning from an
   override to the shipped baseline is itself a change and must pass every
@@ -774,8 +777,10 @@ layers confirmed local overrides on top of them.
   plain `propose` prints `VERIFY<TAB>needed`; `copilot-s` uses review mode
   instead, below). The
   table states that fit is categorical, not measured or equal quality.
-- **Options (alternatives).** Per unpinned route with a known current
-  price, an eligible model (every gate above except the 10% rule) in the
+- **Options (alternatives).** For an unpinned Auto route, eligible priced
+  models are offered only for explicit choice; their price impact versus
+  Auto is unknown. For an unpinned route with a known current price, an
+  eligible model (every gate above except the 10% rule) in the
   route's accepted task area is offered with `bases`: `saving` (≥ 10%
   cheaper; balanced only — cost-led lists the non-cheapest ones as
   considered), `official` (a concrete documented differentiator versus the

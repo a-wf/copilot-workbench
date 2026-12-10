@@ -22,6 +22,7 @@ env vars (COPILOT_HOME, COPILOT_TASK_REPORTS_DIR, etc.) are cleared/
 overridden per test so no test can read or write real user data.
 """
 
+import json
 import os
 import re
 import shutil
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AGENTS_DIR = os.path.join(REPO_ROOT, "agents")
@@ -49,42 +51,42 @@ EXPECTED_AGENTS = {
     # (not a personal `/subagents` override), update this map to match, per
     # README.md's "Agent pipeline" section.
     "discovery": {
-        "model": "gpt-6-luna",
+        "model": "auto",
         "reasoningEffort": "low",
         "tools": ["read", "search"],
     },
     "planner": {
-        "model": "gpt-6.1-sol",
+        "model": "auto",
         "reasoningEffort": "medium",
         "tools": ["read", "search", "web"],
     },
     "coder": {
-        "model": "gpt-6.1-sol",
+        "model": "auto",
         "reasoningEffort": "medium",
         "tools": ["*"],
     },
     "intermediate-coder": {
-        "model": "gpt-6.2-sol",
+        "model": "auto",
         "reasoningEffort": "high",
         "tools": ["*"],
     },
     "senior-coder": {
-        "model": "claude-opus-5.5",
+        "model": "auto",
         "reasoningEffort": "high",
         "tools": ["*"],
     },
     "reviewer": {
-        "model": "claude-sonnet-5.5",
+        "model": "auto",
         "reasoningEffort": "high",
         "tools": ["read", "search", "execute"],
     },
     "tester": {
-        "model": "gpt-6.1-sol",
+        "model": "auto",
         "reasoningEffort": "xhigh",
         "tools": ["*"],
     },
     "test-reviewer": {
-        "model": "claude-sonnet-5.5",
+        "model": "auto",
         "reasoningEffort": "high",
         "tools": ["read", "search", "execute"],
     },
@@ -94,49 +96,49 @@ EXPECTED_ROUTING = {
     "agents": {
         "discovery": {
             "role": "Codebase Mapping Specialist",
-            "model": "gpt-6-luna",
+            "model": "auto",
             "reasoning_effort": "low",
             "context_tier": "long_context",
         },
         "planner": {
             "role": "Implementation Planner",
-            "model": "gpt-6.1-sol",
+            "model": "auto",
             "reasoning_effort": "medium",
             "context_tier": "long_context",
         },
         "coder": {
             "role": "Routine Implementation Engineer",
-            "model": "gpt-6.1-sol",
+            "model": "auto",
             "reasoning_effort": "medium",
             "context_tier": "default",
         },
         "intermediate-coder": {
             "role": "Intermediate Implementation Engineer",
-            "model": "gpt-6.2-sol",
+            "model": "auto",
             "reasoning_effort": "high",
             "context_tier": "default",
         },
         "senior-coder": {
             "role": "Senior Software Engineer / Architect",
-            "model": "claude-opus-5.5",
+            "model": "auto",
             "reasoning_effort": "high",
             "context_tier": "long_context",
         },
         "reviewer": {
             "role": "Code Review Specialist",
-            "model": "claude-sonnet-5.5",
+            "model": "auto",
             "reasoning_effort": "high",
             "context_tier": "long_context",
         },
         "tester": {
             "role": "Test Engineer",
-            "model": "gpt-6.1-sol",
+            "model": "auto",
             "reasoning_effort": "xhigh",
             "context_tier": "default",
         },
         "test-reviewer": {
             "role": "Test Coverage Reviewer",
-            "model": "claude-sonnet-5.5",
+            "model": "auto",
             "reasoning_effort": "high",
             "context_tier": "long_context",
         },
@@ -144,7 +146,7 @@ EXPECTED_ROUTING = {
     "built_in_tools": {
         "task": {
             "role": "Mechanical Shell Task Executor",
-            "model": "gpt-6-luna",
+            "model": "auto",
             "reasoning_effort": "low",
             "context_tier": "default",
         },
@@ -152,7 +154,7 @@ EXPECTED_ROUTING = {
     "task_routing": {
         "small_casual_implementation": {
             "agent": "coder",
-            "model": "gpt-6.1-terra",
+            "model": "auto",
             "reasoning_effort": "low",
             "context_tier": "default",
         },
@@ -161,7 +163,7 @@ EXPECTED_ROUTING = {
             "exempt_change_types": ["pure_prose_docs", "mechanical_git_only"],
             "default": {
                 "agent": "reviewer",
-                "model": "claude-sonnet-5.5",
+                "model": "auto",
                 "reasoning_effort": "high",
                 "context_tier": "long_context",
             },
@@ -172,7 +174,7 @@ EXPECTED_ROUTING = {
                     "implementation_model_unknown",
                 ],
                 "agent": "reviewer",
-                "model": "claude-opus-5.5",
+                "model": "auto",
                 "reasoning_effort": "high",
                 "context_tier": "long_context",
             },
@@ -373,13 +375,58 @@ def parse_agent_routing(path):
 
 
 class TestAgentInventory(unittest.TestCase):
+    def test_shipped_fusion_default_profiles_models_and_conditions(self):
+        routes = {
+            "orchestrator": ("balance", ["gpt-6.2-sol", "gpt-6.1-sol", "claude-sonnet-5.5"]),
+            "discovery": ("efficiency", ["gpt-6-luna", "claude-haiku-5.5", "gpt-6.1-terra"]),
+            "planner": ("balance", ["gpt-6.2-sol", "gpt-6.1-sol", "gemini-4-hydrogen"]),
+            "coder": ("balance", ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gemini-4-hydrogen"]),
+            "coder.small_casual": ("efficiency", ["gpt-6.1-terra", "claude-haiku-5.5"]),
+            "intermediate-coder": ("balance", ["gpt-6.2-sol", "gpt-6.1-sol", "gemini-4-hydrogen"]),
+            "senior-coder": ("intelligence", ["claude-opus-5.5", "gpt-6.2-sol", "gemini-4-neon", "gemini-4-carbon"]),
+            "reviewer": ("intelligence", ["claude-sonnet-5.5", "gpt-6.1-terra", "gemini-4-hydrogen"]),
+            "reviewer.stronger": ("intelligence", ["claude-opus-5.5", "claude-sonnet-5.5", "gemini-4-neon"]),
+            "tester": ("balance", ["gpt-6.2-sol", "gpt-6.1-sol", "gemini-4-hydrogen"]),
+            "test-reviewer": ("intelligence", ["claude-sonnet-5.5", "gpt-6.1-terra", "gemini-4-hydrogen"]),
+            "task": ("efficiency", ["gpt-6-luna", "claude-haiku-5.5", "gpt-6.1-terra"]),
+        }
+        doc = json.loads(Path(REPO_ROOT, "config", "fusion-pools.json").read_text())
+        self.assertEqual(doc["schema_version"], 1)
+        self.assertEqual(doc["kind"], "copilot-toolkit-fusion-pools")
+        self.assertEqual(doc["routes"],
+                         {key: {"profile": profile, "models": models}
+                          for key, (profile, models) in routes.items()})
+        self.assertIn("neither profiles nor pools constrain the runtime", doc["notice"])
+        hydrogen = doc["constraints"]["gemini-4-hydrogen"]
+        for phrase in ("high or xhigh", "verifiably applied", "otherwise omit", "unverified"):
+            self.assertIn(phrase, hydrogen)
+        self.assertIn("Never send confidential data to prohibited providers", doc["constraints"]["provider"])
+        self.assertIn("does not establish provider safety", doc["constraints"]["provider"])
+
+    def test_auto_privacy_language_keeps_unknown_distinct_from_provider_selection(self):
+        with open(ORCHESTRATOR_INSTRUCTIONS, encoding="utf-8") as handle:
+            text = " ".join(handle.read().split())
+        for phrase in (
+                "An unverified Auto route is not evidence that a third-party provider was selected",
+                "Do not demand fixed `/subagents` settings merely because provider exclusion is unverified",
+                "Do not send confidential or otherwise sensitive data to prohibited providers",
+                "advisory pool membership do not waive privacy requirements or prove provider safety"):
+            self.assertIn(phrase, text)
+        readme = " ".join(Path(REPO_ROOT, "README.md").read_text().split())
+        for phrase in (
+                "An unverified Auto route is not evidence that a third-party provider was selected",
+                "Never send sensitive data to prohibited providers",
+                "provider safety cannot be established",
+                "Per-task choices do not authorize persistent settings changes"):
+            self.assertIn(phrase, readme)
+
     def test_small_casual_implementation_and_questions_have_distinct_routes(self):
         with open(ORCHESTRATOR_INSTRUCTIONS, "r", encoding="utf-8") as f:
             instructions = " ".join(f.read().split()).lower()
 
         required_phrases = (
             "for small or casual implementation/edit requests, delegate implementation using the `task` tool to invoke the named custom agent `coder`",
-            "model: gpt-6.1-terra`, `reasoning_effort: low`, and `context_tier: default`",
+            "model: auto`, `reasoning_effort: low`, and `context_tier: default`",
             "this is the default implementation delegation for meaningful small/casual work, not a route to the built-in `task` shell executor",
             "the main session defines the scope, coordinates the work, and retains oversight of the result",
             "genuinely trivial edits are the exception: when the handoff would cost more than the edit itself",
@@ -469,7 +516,7 @@ class TestAgentInventory(unittest.TestCase):
             task_route,
             {
                 "role": "Mechanical Shell Task Executor",
-                "model": "gpt-6-luna",
+                "model": "auto",
                 "reasoning_effort": "low",
                 "context_tier": "default",
             },
@@ -575,7 +622,7 @@ class TestAgentInventory(unittest.TestCase):
                     expected["reasoningEffort"],
                 )
 
-    def test_documented_agent_routing_matches_config_and_keeps_small_casual_terra(self):
+    def test_documented_agent_routing_matches_config_and_small_casual_auto(self):
         routing = parse_agent_routing(ROUTING_CONFIG)
         with open(os.path.join(REPO_ROOT, "README.md"), "r", encoding="utf-8") as f:
             readme_lines = f.read().splitlines()
@@ -645,15 +692,15 @@ class TestAgentInventory(unittest.TestCase):
                 )
 
         small_casual = routing["task_routing"]["small_casual_implementation"]
-        self.assertEqual(small_casual["model"], "gpt-6.1-terra")
+        self.assertEqual(small_casual["model"], "auto")
         self.assertEqual(small_casual["reasoning_effort"], "low")
         self.assertTrue(
             any(
                 "| `coder` |" in line
-                and "small/casual route: `gpt-6.1-terra`, `low`" in line
+                and "small/casual: `low`" in line
                 for line in readme_lines
             ),
-            "README should distinguish the small/casual Terra low route from the default coder medium route",
+            "README should distinguish small/casual low effort from default coder medium",
         )
 
     def test_code_review_routing_is_mandatory_with_conditional_model_override(self):
@@ -669,7 +716,7 @@ class TestAgentInventory(unittest.TestCase):
             policy["default"],
             {
                 "agent": "reviewer",
-                "model": "claude-sonnet-5.5",
+                "model": "auto",
                 "reasoning_effort": "high",
                 "context_tier": "long_context",
             },
@@ -683,7 +730,7 @@ class TestAgentInventory(unittest.TestCase):
                     "implementation_model_unknown",
                 ],
                 "agent": "reviewer",
-                "model": "claude-opus-5.5",
+                "model": "auto",
                 "reasoning_effort": "high",
                 "context_tier": "long_context",
             },
@@ -788,9 +835,9 @@ class TestAgentInventory(unittest.TestCase):
             "no-executable-behavior is not an exemption for tests or configuration",
             "review each coherent batch, not each individual edit",
             "pure prose/docs and mechanical git-only operations are normally exempt",
-            "default to `claude-sonnet-5.5` at high effort and long context",
+            "both ship with `auto` at high effort and long context",
             "intermediate-coder authorship alone never selects the stronger route",
-            "`claude-opus-5.5` high/long-context route for senior-coder-authored, complex/high-risk, or unknown implementation-model work",
+            "`reviewer.stronger` for senior-coder-authored, complex/high-risk, or unknown implementation-model work",
             "one comprehensive review",
             "up to 3 focused verification rounds",
             "not a reset of the four-call budget",
@@ -1264,6 +1311,177 @@ class TestRequestPricingConfigInstall(BaseHomeTestCase):
 
 
 class TestModelRefreshDistribution(BaseHomeTestCase):
+    def test_installer_fusion_preflight_refuses_before_any_install_mutation(self):
+        root = os.path.realpath(self.home)
+        for case in ("unfinished-journal", "symlink-state"):
+            for dry_run in (False, True):
+                with self.subTest(case=case, dry_run=dry_run):
+                    self.home = os.path.join(root, f"preflight-{case}-{dry_run}")
+                    custom = Path(self.home, "custom")
+                    custom.mkdir(parents=True)
+                    state = custom / "model-refresh"
+                    if case == "unfinished-journal":
+                        state.mkdir()
+                        sentinel = state / "fusion-pools-journal.json"
+                    else:
+                        outside = Path(self.home, "outside")
+                        outside.mkdir()
+                        state.symlink_to(outside, target_is_directory=True)
+                        sentinel = outside / "sentinel"
+                    sentinel.write_bytes(b"do not change\n")
+                    env = self.env()
+                    env["COPILOT_HOME"] = str(custom)
+                    args = ["bash", INSTALL_SH] + (["--dry-run"] if dry_run else [])
+                    result = subprocess.run(args, env=env, cwd=REPO_ROOT, capture_output=True,
+                                            text=True, timeout=30)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("preflight failed; nothing was changed", result.stderr)
+                    self.assertEqual(sentinel.read_bytes(), b"do not change\n")
+                    self.assertFalse(Path(self.home, ".copilot-cli-toolkit").exists())
+                    self.assertFalse(Path(self.home, ".local").exists())
+                    self.assertFalse(Path(self.home, ".copilot").exists())
+        self.home = root
+
+    def test_installer_supports_symlink_ancestors_for_home_in_both_modes(self):
+        root = Path(os.path.realpath(self.home))
+        physical = root / "physical"
+        physical.mkdir()
+        alias = root / "alias"
+        alias.symlink_to(physical, target_is_directory=True)
+        shipped = Path(REPO_ROOT, "config", "fusion-pools.json").read_bytes()
+        for copy_mode in (False, True):
+            with self.subTest(copy=copy_mode):
+                name = "copy" if copy_mode else "symlink"
+                (physical / name).mkdir()
+                self.home = str(alias / name)
+                custom = Path(self.home, "custom-copilot")
+                env = self.env()
+                env["COPILOT_HOME"] = str(custom)
+                args = ["bash", INSTALL_SH] + (["--copy"] if copy_mode else [])
+                result = subprocess.run(args, env=env, cwd=REPO_ROOT, capture_output=True,
+                                        text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                pool = physical / name / "custom-copilot" / "model-refresh" / "fusion-pools.json"
+                self.assertFalse(pool.is_symlink())
+                self.assertEqual(pool.read_bytes(), shipped)
+        self.home = str(root)
+
+    def test_fusion_seed_fresh_existing_and_repeated_copy_and_symlink_installs(self):
+        root = os.path.realpath(self.home)
+        shipped = Path(REPO_ROOT, "config", "fusion-pools.json").read_bytes()
+        for copy_mode in (False, True):
+            for existing in (False, True):
+                with self.subTest(copy=copy_mode, existing=existing):
+                    self.home = os.path.join(root, f"fusion-{copy_mode}-{existing}")
+                    os.makedirs(self.home)
+                    custom = os.path.join(self.home, "custom-copilot")
+                    pool = Path(custom, "model-refresh", "fusion-pools.json")
+                    settings = Path(custom, "settings.json")
+                    pins = pool.parent / "user-config.json"
+                    pool.parent.mkdir(parents=True)
+                    settings.write_bytes(b'{"subagents":{"agents":{"coder":{"model":"native-pin"}}}}\n')
+                    pins.write_bytes(b'{"pins":{"tester":{"model":"user-pin"}}}\n')
+                    before_settings, before_pins = settings.read_bytes(), pins.read_bytes()
+                    edited = json.loads(shipped)
+                    edited["routes"]["coder"]["models"].append("user-custom")
+                    edited_bytes = (json.dumps(edited, indent=2) + "\n").encode()
+                    if existing:
+                        pool.write_bytes(edited_bytes)
+                    env = self.env()
+                    env["COPILOT_HOME"] = custom
+                    args = ["bash", INSTALL_SH] + (["--copy"] if copy_mode else [])
+                    result = subprocess.run(args, env=env, cwd=REPO_ROOT, capture_output=True,
+                                            text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertFalse(pool.is_symlink())
+                    self.assertEqual(pool.read_bytes(), edited_bytes if existing else shipped)
+                    pool.write_bytes(edited_bytes)
+                    result = subprocess.run(args, env=env, cwd=REPO_ROOT, capture_output=True,
+                                            text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(pool.read_bytes(), edited_bytes)
+                    self.assertEqual(settings.read_bytes(), before_settings)
+                    self.assertEqual(pins.read_bytes(), before_pins)
+                    helper = Path(self.home, ".local", "bin", "copilot-model-refresh.py")
+                    status = subprocess.run([sys.executable, "-B", str(helper), "fusion-status"],
+                                            env=env, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+                    self.assertIn("user-custom", status.stdout)
+                    self.assertIn("Advisory only; not enforced", status.stdout)
+        self.home = root
+
+    def test_fresh_installs_use_auto_and_preserve_existing_pins(self):
+        root_home = self.home
+        expected_routes = {
+            "discovery": ("low", "long_context"),
+            "planner": ("medium", "long_context"),
+            "coder": ("medium", "default"),
+            "coder.small_casual": ("low", "default"),
+            "intermediate-coder": ("high", "default"),
+            "senior-coder": ("high", "long_context"),
+            "reviewer": ("high", "long_context"),
+            "reviewer.stronger": ("high", "long_context"),
+            "tester": ("xhigh", "default"),
+            "test-reviewer": ("high", "long_context"),
+            "task": ("low", "default"),
+        }
+        for copy_mode in (False, True):
+            for existing in (False, True):
+                with self.subTest(copy=copy_mode, existing=existing):
+                    self.home = os.path.join(root_home, f"copy-{copy_mode}-existing-{existing}")
+                    os.makedirs(self.home)
+                    copilot = os.path.join(self.home, ".copilot")
+                    settings = os.path.join(copilot, "settings.json")
+                    config = os.path.join(copilot, "model-refresh", "user-config.json")
+                    settings_bytes = b'{"theme":"user","subagents":{"agents":{"coder":{"model":"inherit"}}}}\n'
+                    config_bytes = b'{"pins":{"reviewer.stronger":{"model":"user-model"}}}\n'
+                    if existing:
+                        os.makedirs(os.path.dirname(config))
+                        with open(settings, "wb") as handle:
+                            handle.write(settings_bytes)
+                        with open(config, "wb") as handle:
+                            handle.write(config_bytes)
+                    args = ["--copy"] if copy_mode else []
+                    result = subprocess.run(
+                        ["bash", INSTALL_SH, *args], env=self.env(), cwd=REPO_ROOT,
+                        capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    for agent, expected in EXPECTED_AGENTS.items():
+                        path = os.path.join(copilot, "agents", agent + ".agent.md")
+                        self.assertEqual(os.path.islink(path), not copy_mode)
+                        self.assertEqual(parse_frontmatter(path)["model"], "auto")
+                        self.assertEqual(parse_frontmatter(path)["reasoningEffort"],
+                                         expected["reasoningEffort"])
+                    helper = os.path.join(self.home, ".local", "bin", "copilot-model-refresh.py")
+                    status = subprocess.run(
+                        [sys.executable, "-B", helper, "status", "--instructions"],
+                        env=self.env(), cwd=self.home, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+                    rows = {}
+                    for line in status.stdout.splitlines():
+                        if not line.strip() or line.startswith("#"):
+                            continue
+                        key, *cells = line.split()
+                        rows[key] = dict(cell.split("=", 1) for cell in cells)
+                    self.assertEqual(set(rows), set(expected_routes))
+                    for key, (effort, context) in expected_routes.items():
+                        model = "auto"
+                        if existing and key in ("coder", "coder.small_casual"):
+                            model = "OMIT"
+                        if existing and key == "reviewer.stronger":
+                            model = "user-model"
+                        self.assertEqual(rows[key], {"model": model, "reasoning_effort": effort,
+                                                     "context_tier": context}, key)
+                    if existing:
+                        with open(settings, "rb") as handle:
+                            self.assertEqual(handle.read(), settings_bytes)
+                        with open(config, "rb") as handle:
+                            self.assertEqual(handle.read(), config_bytes)
+                    else:
+                        self.assertFalse(os.path.exists(settings))
+                        self.assertFalse(os.path.exists(config))
+        self.home = root_home
+
     def test_install_modes_ship_helper_catalog_routes_and_preserve_local_data_on_uninstall(self):
         self.home = os.path.realpath(self.home)
         state_dir = os.path.join(self.home, ".copilot", "model-refresh")
@@ -1341,14 +1559,14 @@ class TestModelRefreshDistribution(BaseHomeTestCase):
     def test_shipped_directive_routes_explicit_parameters_through_effective_table(self):
         with open(ORCHESTRATOR_INSTRUCTIONS, encoding="utf-8") as handle:
             text = handle.read()
-        directive = text.split("### Local effective-routing overrides", 1)[1].split(
-            "### Built-in Task tool route", 1)[0]
-        for phrase in ("Before each\ndelegation", "copilot-model-refresh.py status --instructions",
+        directive = " ".join(text.split("### Local effective-routing overrides", 1)[1].split(
+            "### Built-in Task tool route", 1)[0].split())
+        for phrase in ("Before each delegation", "copilot-model-refresh.py status --instructions",
                        "`reasoning_effort`", "`context_tier`", "`coder.small_casual`",
                        "`reviewer.stronger`", "`task`", "`OMIT` must be left out",
-                       "never pass the word `OMIT` or `inherit`",
-                       "does not document whether explicit task parameters",
-                       "explicitly requests"):
+                       "never pass `OMIT` or `inherit`",
+                       "does not document precedence between explicit task parameters and native",
+                       "subject to runtime policy and explicit user direction"):
             self.assertIn(phrase, directive)
 
 

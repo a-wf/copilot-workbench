@@ -6,6 +6,32 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-10
+
+### Known safety issues — session exit (still open)
+
+- The session-exit issues listed under 3.1.0 remain unresolved. Do not
+  launch or resume sessions through `copilot-s` until they are fixed.
+
+### Added
+
+- Add advisory Fusion pools for each role and a `p` → `w` workflow to
+  preview and update project and local pools using verified evidence.
+  Pools and per-agent profiles are not enforced by the CLI.
+- Seed a local advisory pool on installation without overwriting an
+  existing one; preserve managed pins and native `/subagents` settings.
+
+### Changed
+
+- Request Auto for shipped subagent routes while preserving user overrides.
+  CLI documentation does not confirm that `model: auto` in agent
+  frontmatter overrides a fixed parent model.
+- Preserve menu `p` model recommendations and support explicit per-route
+  return to Auto without claiming an unknown price comparison.
+- Clarify that unknown Auto provider routing alone is not evidence that a
+  third-party provider was selected; sensitive data still requires a
+  verified safe route.
+
 ## [3.2.0] - 2026-12-09
 
 ### Known safety issues — session exit (still open)

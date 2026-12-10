@@ -38,7 +38,7 @@ and accept the maintenance and orchestration overhead that comes with it.
 
 | Area | Copilot Auto mode | This toolkit |
 |---|---|---|
-| Model selection | Copilot chooses dynamically based on the current request | Each custom role has a visible default model, with personal overrides available through `/subagents` |
+| Model selection | Copilot chooses dynamically when set to Auto | Routes ship with Auto defaults; personal overrides are available through `/subagents` |
 | Workflow | Flexible; Copilot decides whether and how to delegate | A documented task-tier policy decides which roles run; all source/code changes, including tests and behavior-affecting configuration, receive independent review |
 | Cost control | Relies mainly on Copilot's automatic routing and account limits | Uses cheaper routine roles, tiered reviewer routing, conditional stages, and bounded review/test loops |
 | Role separation | May handle planning, implementation, review, and testing in one session | Separates discovery, planning, production coding, review, and testing into narrowly-scoped roles |
@@ -100,7 +100,8 @@ sessions may need a reload or restart.
   `o` shows the other alternatives, and local overrides are applied only
   after a final `yes`. The full report (all models, rejected candidates,
   raw rates) is an optional details view.
-  Shipped defaults and your own `/subagents` values are never overwritten.
+  Routing defaults and your own `/subagents` values are never overwritten by
+  this routing flow. A separate `w` choice reviews advisory Fusion pools.
 - **Automatic per-task usage reports** — every session exit appends
   token counts, model-call time, reasoning-effort intent, and an estimated
   USD cost to a cumulative Markdown report for the task associated with
@@ -550,7 +551,9 @@ or partial, 130 interrupted.
 
 Menu option `p) Refresh subagent models from current prices` (also offered
 when there are no saved sessions — there, Enter still starts a new session
-and `p` returns to that menu instead of launching anything) runs
+and `p` returns to that menu instead of launching anything) offers routing
+(Enter) or [advisory Fusion pools](#advisory-fusion-pools) (`w`). The
+routing choice runs
 `copilot-model-refresh.py propose --review --draft` in the **balanced**
 policy (the default): it fetches the model list, prices and comparisons,
 then shows ONE numbered **draft mapping** table of every route — a draft
@@ -732,8 +735,9 @@ helper.
    preselected and no quality recommendation is implied (the draft
    table's ranking above only decides which option is drafted first). In
    the cost-led policy you type option numbers (at most one per route), `d`
-   for the details view, or Enter for none. Pinned routes and routes with
-   an unknown current price get no options.
+   for the details view, or Enter for none. Pinned routes get no options;
+   Auto routes may offer verified models for explicit selection, without
+   claiming a price comparison to Auto.
 6. **Details view (optional).** `d` at the prompt, `copilot-model-refresh.py
    details [--proposal-id ID]` or `propose/preview --details` prints the
    full report: for each route the reason and evidence for every
@@ -854,17 +858,21 @@ route only when the route is not pinned and the model:
   output of the Default-tier rates — and, for `long_context` routes, also of
   the rates billed above the long-context threshold); in the balanced
   policy that same rule marks a "saving" option, and a not-cheaper option
-  needs an official differentiator or a third-party comparison as above. A
-  current model that is unpriced (shipped default or override alike) is
-  always kept and gets no options: no price impact can be shown.
+  needs an official differentiator or a third-party comparison as above.
+  Auto has no fixed price: it is never automatically replaced on price
+  grounds, but eligible models can be selected explicitly without a
+  claimed price comparison. An unpriced managed override can also offer an
+  explicit return to the shipped Auto route when route evaluation is available.
 
 The effort and context tier stay those of the route baseline. Nothing is
 inferred from price or release date; unknown, unavailable, unverified,
 stale, or unpriced always means *keep* with the reason shown — including
 for an existing managed override whose evidence can no longer be
-re-verified (it is kept, never silently reverted; returning to the shipped
-default is a change that must pass the same availability, reasoning-level
-and catalog gates; `reset` returns it unconditionally). All dates you or a
+re-verified (it is kept, never silently reverted). Returning to a fixed
+shipped default requires the same availability, reasoning-level and catalog
+gates. Returning one managed route to shipped Auto is an explicit choice;
+Auto's selected model and reasoning level are not verified. `reset` removes
+all managed overrides. All dates you or a
 catalog enter (`reviewed_on`, `retrieved_on`, `expires_on`, `verified_on`)
 are compared with your **local** calendar date. A catalog (shipped or local) whose review or any source
 `retrieved_on` date lies in the future, whose sources postdate its review,
@@ -940,21 +948,30 @@ the next run after a crash, Ctrl-C deferred while it commits) updates:
 **How the orchestrator uses it.** The shipped orchestrator instructions
 tell it to run `copilot-model-refresh.py status --instructions` before each
 delegation to a toolkit route. That command is local and read-only (no
-network, pricing, or catalog) and reads `settings.json` live, so a
-`/subagents` change is honored on the next delegation without running `p`:
+network, pricing, or catalog) and reads `settings.json` live, so it can
+reflect a `/subagents` change without running `p`:
 
 ```
-discovery            model=gpt-6-luna reasoning_effort=low context_tier=long_context
+discovery            model=auto reasoning_effort=low context_tier=long_context
 coder                model=OMIT reasoning_effort=medium context_tier=default
 ```
 
-`OMIT` means the field is left out of the task call so your live
-`/subagents` value applies (the task tool has no `inherit` value). If the
-command is unavailable or reports the routing unavailable (for example an
-unreadable `settings.json` or a pending interrupted apply), the generated
-table — same `OMIT` rule — or else the shipped defaults apply.
+`OMIT` means the field is left out of the task call to defer to your live
+`/subagents` value (the task tool has no `inherit` value). If the
+agent's native model is explicitly set to `inherit`, its small/casual or
+stronger context route also omits the model, unless that context has an
+explicit user-config model pin. Context-specific effort and tier remain
+unchanged. This setting persists in Copilot's personal settings across
+sessions and toolkit installs. If the command is unavailable or reports
+the routing unavailable (for example an unreadable `settings.json` or a
+pending interrupted apply), the generated table may be stale. Verify the
+current native and context-specific settings before using it; if they
+cannot be verified, pause rather than guessing. If neither source or any native
+setting fixes the model, the shipped route requests Auto. Auto's selected
+model and price are unknown; menu `p` offers eligible explicit choices
+without claiming savings relative to Auto.
 
-**Limits.** Copilot CLI 1.0.112 documents the per-agent `subagents.agents`
+**Limits.** Copilot CLI 1.0.124 documents the per-agent `subagents.agents`
 settings but not their precedence over explicit task-tool parameters, and
 one per-agent value cannot express the small/casual coder or stronger
 reviewer contexts. Omitting a field is the only way to leave a native value
@@ -1050,22 +1067,24 @@ prints a `PROPOSAL` id so options can be selected.
   BenchLeader comparison allowlist also reads the separate **SWE Atlas
   v1.1: Test Writing** row (Scale AI SEAL). The leaderboard parser checks
   the canonical URL, the exact title and the exact "Published by" line
-  (Artificial Analysis) and reads, for the five registered models only
-  (`claude-sonnet-5.5`, `claude-opus-5.5`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6.2-sol`),
-  each row's model, stated effort (from the row's own link and label),
-  score and result publication date; a registered model's row in any
+  (Artificial Analysis) and reads the five registered models and exact,
+  unique official identities discovered on each board (see
+  [advisory Fusion pools](#advisory-fusion-pools)). It reads each matched
+  row's model, stated effort (from the row's own link and label),
+  score and result publication date; a matched model's row in any
   other shape, a repeated model/effort row or an invalid value or date is
   unknown — a malformed row makes the model/effort it names unknown even
   when another, well-formed row exists for it (and every result of that
-  model when its effort cannot be identified); rows about other models
-  have no effect. Only the rows the page shows (its top 60) are seen, and
+  model when its effort cannot be identified). Ambiguous discovered
+  identities are excluded. Only rows the page shows are seen, and
   an option is shown as compared only when BOTH models have a usable row
   at the route's exact levels (a missing row is named as missing).
   Reasoning effort is recorded only where the page states it per column
   (BenchLeader: e.g. `max`); BenchLM states none, so it is "unknown". The
   route's own level is shown next to it, and a mismatch is labelled
   ("setup differs"). Remote free text is never stored or shown: labels come
-  from the allowlist, names from the registry, values are numbers (all
+  from the allowlist, names from official identities or the registry,
+  slugs from validated row links and values are numbers (all
   remote and error text is stripped of control, ANSI and bidi characters).
 - **Cache and freshness.** `~/.copilot/model-refresh/benchmark-evidence.json`
   (0600; URL, fetch time, page date, content SHA-256, parser version and
@@ -1078,7 +1097,7 @@ prints a `PROPOSAL` id so options can be selected.
   result date the source states for it (a page's own "updated" date —
   which BenchLeader renews daily — is never used as a result date, and a
   re-fetch never makes an old result look new).
-- **Which results count (policy v2).** Only *counted* results can make an
+- **Which results count (policy v3).** Only *counted* results can make an
   option visible (basis "benchmark") or draft it; everything else is
   shown as context with the reason. A result counts for a route only when
   **all** of these hold:
@@ -1653,26 +1672,89 @@ documented tradeoffs.
 
 ## Agent pipeline
 
-The orchestrator and all eight agents now include a **conditional Fusion
-policy**: prefer role-specific candidate pools with `efficiency` for cheap
-mapping/mechanical work, `balance` for planning/implementation/testing, and
-`intelligence` for senior implementation and review. The full route table
-is in `instructions/copilot-instructions.md`.
-These are requested constraints, **not an active runtime allowlist**.
-When enforced, Fusion may choose only from the intersection of the role's
-pool and the models it offers; if the intersection is empty, the pool is
-not broadened. A router-preferred model outside the pool is accepted only
-when dated benchmark evidence shows it is at least as good as the best pool
-model **and** its official per-token price is at most half. Pools were
-re-evaluated on 2026-12-09 and now include `claude-haiku-5.5` and Gemini 4
-models where FrontierCode 2.0, Terminal-Bench 4.1, and price support them;
-OpenRouter-routed models are excluded. Fusion/HydraFusion is enabled by this policy only after native allowlist
-and per-agent profile enforcement are verified and configured through
-supported controls. Otherwise the existing effective routes stay in use,
-with the missing restrictions disclosed; an already-active Auto route
-remains Auto and is not claimed to have an enforced candidate pool. Ordered model
-fallback lists are not Fusion allowlists. No `/subagents` settings or
-frontmatter model fields are changed by adding these instructions.
+The orchestrator and all eight agents **prefer Auto / Copilot Fusion** at
+launch where supported and permitted. The
+[routing instructions](instructions/copilot-instructions.md#preferred-copilot-fusion-profiles-and-advisory-candidate-pools)
+consult the local advisory profiles and pools. An unverified Auto route is
+not evidence that a third-party provider was selected and is not, alone, a
+reason to demand fixed `/subagents` settings. Never send sensitive data to
+prohibited providers such as OpenRouter-routed models. If that data would be
+shared and provider safety cannot be established, use a verified safe
+per-task route or pause. Per-task choices do not authorize persistent
+settings changes, override pins, or establish CLI precedence.
+
+Copilot CLI 1.0.124 does not document enforceable Fusion model allowlists,
+independent per-agent `autoTier` selection, or precedence between explicit
+task parameters and `/subagents`. The pools and profiles are preferences,
+not evidence of enforcement. The benchmark and price criteria for off-pool
+models inform future routing only; a running agent cannot reject or switch
+the selected model.
+
+### Advisory Fusion pools
+
+The versioned defaults are [`config/fusion-pools.json`](config/fusion-pools.json).
+Installations, including `--copy`, seed
+`$COPILOT_HOME/model-refresh/fusion-pools.json` (default
+`~/.copilot/model-refresh/fusion-pools.json`) only when absent; later
+installs preserve local edits. `copilot-model-refresh.py fusion-status`
+prints the validated local preferences without network or writes. If it is
+unavailable, the preference is unknown; do not infer an enforced pool.
+It refuses to show preferences while a Fusion transaction is in progress or
+an unfinished journal needs recovery.
+Hydrogen is advisory only when `high` or `xhigh` effort is verifiably
+applied; otherwise omit it. Gemini effort control remains unverified.
+
+In `copilot-s` menu `p`, choose `w` for the separate pool flow; Enter
+continues the existing routing flow. Enter an **absolute toolkit checkout
+root**, never inferred from the current directory or installed helper. The
+flow shows both exact paths, fresh cached evidence for any offered
+additions, explicit removal choices and the two diffs. Nothing is selected
+automatically. Only exact `yes` writes both pools; it does not change model
+routes, pins, native settings, generated instructions or other refresh
+state. Refresh the regular `p` evidence first if the cache is stale.
+Evidence and availability gates are conservative: many roles or models
+may have no eligible suggestions, including when a best reference or
+matching effort cannot be verified. Terminal-Bench is reference-only and
+can veto, not independently authorize, a pool addition. A single-member pool
+can be its own reference only when the candidate comparison provides fresh,
+dated, exact-effort evidence for both models. Promotional prices are usable
+only with an unambiguous future expiry; unrecognized or conditional offers
+are excluded. Promotional footnotes must use a recognized unconditional
+form; extra or separate unclear conditions cannot establish eligibility.
+
+The regular `p` refresh automatically discovers candidates from the official
+pricing snapshot and the two fixed leaderboards. The official display name
+must be unique and match each leaderboard row exactly, as must the official
+provider and the row's developer. Both leaderboard links must identify the
+same source slug on both boards; slugs are read from the rows, not generated.
+Ambiguous names, slugs or malformed rows are excluded from all counted
+benchmark comparisons, including regular routing. Candidates still need
+official capability and account-availability checks, fresh dated scores at
+the exact effort, the existing conflict checks, and qualifying prices. No
+model registration or invented score is needed. A change to the official
+identity set invalidates the benchmark cache; refresh regular `p` evidence
+before requesting additions.
+
+Pool writes use cooperative checkout and local locks, rechecks, backups and
+a separate journal in `model-refresh/fusion-backups/` and
+`model-refresh/fusion-pools-journal.json`. If interrupted, select the same
+checkout and explicitly choose recovery; a moved checkout, symlink, changed
+protected target, or unsafe journal stops recovery and retains the backups for manual
+resolution. The checkout lock persists in its Git common directory. Locks
+coordinate toolkit operations, not unrelated editors: an uncooperative
+writer can still race between a recheck and replacement. Uninstall preserves
+the local pool, journal and backups with other refresh state; recover an
+unfinished transaction before removing the helper.
+Installation preflights the seed before changing installed files. Symlinked
+ancestors of the selected home and checkout are resolved; protected final
+entries and transaction paths must still be non-symlinks.
+
+The shipped agent frontmatter and toolkit routing defaults request `auto`;
+existing native and managed overrides are preserved. A fixed route reported
+by the live helper is disclosed, not silently overridden. Required models
+and organization policy still apply. CLI documentation does not explicitly
+confirm `auto` in agent frontmatter, and these defaults do not prove which
+model actually ran.
 
 > **Upgrading to this release?** The retired `fixer` agent is deleted
 > from this repo, but a plain `git pull` does not remove it from
@@ -1684,22 +1766,22 @@ frontmatter model fields are changed by adding these instructions.
 > merely gets updated in place isn't enough to remove a path that no
 > longer exists in this repo.
 
-| Role | Purpose | Example model¹ |
+| Role | Purpose | Shipped route¹ |
 |---|---|---|
-| `discovery` | Read-only mapping of broad/unfamiliar codebase areas before planning or coding starts | `gpt-6-luna` (effort: `low`) |
-| `planner` | Turns an ambiguous/design-heavy task into an ordered implementation plan, consuming discovery's output instead of re-exploring | `gpt-6.1-sol` (effort: `medium`) |
-| `coder` | Routine implementation and targeted fixes: CRUD, UI, standard logic | `gpt-6.1-sol` (effort: `medium`; small/casual route: `gpt-6.1-terra`, `low`) |
-| `intermediate-coder` | Bounded, moderately complex implementation and targeted fixes: multi-file changes following established patterns, bounded async/state handling — an alternative to `coder`/`senior-coder`, never an extra stage | `gpt-6.2-sol` (effort: `high`) |
-| `senior-coder` | Complex implementation and targeted fixes: multi-file architecture, async state, schema/data-model changes, deep structural bugs, new services | `claude-opus-5.5` (effort: `high`) |
-| `reviewer` | One comprehensive review, then up to 3 bounded focused-verification rounds on prior findings/regressions only; never rewrites | `claude-sonnet-5.5` (effort: `high`; Opus for stronger override) |
-| `tester` | Writes and runs tests, only when behavior merits it; bounded test/fix loop (max 3 rounds) | `gpt-6.1-sol` (effort: `xhigh`) |
-| `test-reviewer` | Complex/high-risk-only quality gate on test coverage/trust, same bounded verification discipline as `reviewer` | `claude-sonnet-5.5` (effort: `high`) |
+| `discovery` | Read-only mapping of broad/unfamiliar codebase areas before planning or coding starts | `auto` (effort: `low`) |
+| `planner` | Turns an ambiguous/design-heavy task into an ordered implementation plan, consuming discovery's output instead of re-exploring | `auto` (effort: `medium`) |
+| `coder` | Routine implementation and targeted fixes: CRUD, UI, standard logic | `auto` (effort: `medium`; small/casual: `low`) |
+| `intermediate-coder` | Bounded, moderately complex implementation and targeted fixes: multi-file changes following established patterns, bounded async/state handling — an alternative to `coder`/`senior-coder`, never an extra stage | `auto` (effort: `high`) |
+| `senior-coder` | Complex implementation and targeted fixes: multi-file architecture, async state, schema/data-model changes, deep structural bugs, new services | `auto` (effort: `high`) |
+| `reviewer` | One comprehensive review, then up to 3 bounded focused-verification rounds on prior findings/regressions only; never rewrites | `auto` (effort: `high`) |
+| `tester` | Writes and runs tests, only when behavior merits it; bounded test/fix loop (max 3 rounds) | `auto` (effort: `xhigh`) |
+| `test-reviewer` | Complex/high-risk-only quality gate on test coverage/trust, same bounded verification discipline as `reviewer` | `auto` (effort: `high`) |
 
 Routine mechanical shell/git operations use a separate built-in route:
 
-| Built-in role | Purpose | Example model |
+| Built-in role | Purpose | Shipped route |
 |---|---|---|
-| `task` (Copilot CLI built-in; not a custom agent) | Executes a safe, bounded shell/git operation such as a known formatter/build/test command or an explicitly requested commit | `gpt-6-luna` (effort: `low`) |
+| `task` (Copilot CLI built-in; not a custom agent) | Executes a safe, bounded shell/git operation such as a known formatter/build/test command or an explicitly requested commit | `auto` (effort: `low`) |
 
 The built-in `task` subagent is not a ninth custom agent: it has no
 `agents/task.agent.md` and `/agent` continues to list the eight custom
@@ -1719,10 +1801,12 @@ without authorization. If the built-in Task tool is unavailable or a
 command needs security-sensitive/complex judgment, handle it in the main
 session and explain why.
 
-Small or casual implementation/edit requests follow a separate default
-route: use the `task` tool to invoke the named custom agent `coder` (not
-the built-in `task` shell executor), with `model: gpt-6.1-terra`,
-`reasoning_effort: low`, and `context_tier: default`. The main session
+Small or casual implementation/edit requests follow the
+`coder.small_casual` route: use the `task` tool to invoke the named custom
+agent `coder` (not the built-in `task` shell executor). Its shipped route
+is `model: auto`, `reasoning_effort: low`, and
+`context_tier: default`; follow the live route and omit the model when it
+reports `OMIT`. The main session
 scopes and coordinates the work and retains oversight. `coder` implements
 only and does not test or
 review its own changes; every code batch receives an independent reviewer
@@ -1752,49 +1836,24 @@ time and confirmed material defects/regressions, not by agent count or
 self-reported quality; see [Feature delivery
 tracking](#feature-delivery-tracking).
 
-Model choices follow a provisional cost/capability tiering (start cheap for routine
-work, step up for design/routing and higher-scrutiny review):
-`gpt-6-luna` is the cheapest/fastest tier for read-only discovery, bounded
-mechanical task execution; `gpt-6.1-sol` is the quality-first default for
-routine implementation at medium effort and remains on planning and
-testing; `gpt-6.1-terra` at low effort handles the small/casual coder
-route; `gpt-6.2-sol` at high effort (default context) handles bounded,
-moderately complex `intermediate-coder` work; `claude-sonnet-5.5`
-handles routine review and the `test-reviewer` coverage gate; and
-`claude-opus-5.5` is reserved for `senior-coder` implementation and the
-stronger reviewer override. Routine coder code changes, and
-intermediate-coder changes on tasks that are not complex/high-risk, use
-`claude-sonnet-5.5` at high effort and long context for review;
-senior-coder-authored, complex/high-risk, or unknown-implementation-model
-changes use Opus at high/long-context (intermediate-coder authorship alone
-does not). `test-reviewer` judges test
-coverage/trust rather than implementation correctness, so it uses Sonnet
-5.5 to keep Opus reserved for high-risk implementation and correctness
-review.
-These are conservative, quality-first routing recommendations; no local
-benchmark establishes coding or review quality. Artificial Analysis task
-cost figures, where cited, are illustrative comparisons—not Copilot bills
-and not proof of coding or review quality. Actual cost varies with tokens,
-cache use, and verbosity.
-The reviewer role links to the dated Artificial Analysis model pages and
-GitHub's official per-token pricing.
-`discovery` uses
-`gpt-6-luna` at low effort with long context for mapping broad codebases.
+The default model for each route is `auto`; the router selects the actual
+model. Menu `p` uses fixed role-specific reference models to evaluate
+eligible explicit choices, not as the current Auto model or its price.
 Each `reasoningEffort` is a per-agent frontmatter default
 (CLI v1.0.66+) — override per-installation via `/subagents` rather than
 editing `agents/*.agent.md` directly.
 
-Hard routing defaults also live in `config/agent-routing.yaml` and are
+Shipped routing defaults also live in `config/agent-routing.yaml` and are
 installed to `~/.copilot/agent-routing.yaml`. This YAML file is a toolkit
 convention — not an official Copilot CLI config file — used to make the
 orchestrator's task-tool calls explicit for `model`, `reasoning_effort`,
 and `context_tier`. The same table is mirrored in
 `instructions/copilot-instructions.md`, which is the file Copilot actually
-loads automatically, so the orchestrator can pass those values as hard
-task-call parameters instead of relying only on Markdown suggestions.
+loads automatically, so the orchestrator can use those values when the
+shipped route applies.
 
 ¹ Models listed in each `agents/*.agent.md` file are this release's
-shipped, CI-validated defaults — not a recommendation frozen in time, but
+shipped defaults — not proof of runtime model selection, but
 also not something you need to edit source to change. For a personal
 override, use `/subagents` in a session to reassign an agent's model for
 your own installation; that's a per-installation setting and does not
@@ -1841,8 +1900,11 @@ reviews](#attribution-coverage-and-recorded-reviews).
 
 For standard, complex, and high-risk tasks, and for broad discovery or
 design planning at any tier, the orchestrator asks the user to approve
-routing before substantive work unless runtime autopilot is active. The proposal names configured stages and
-their agent/model/effort/context, plus every skipped group and reason; the
+routing before substantive work unless runtime autopilot is active. Each
+routing approval names every proposed agent's desired Auto / Copilot
+Fusion route and intended profile, observed effective route or `unknown`,
+effort/context when known, and model allowlist and per-agent profile
+enforcement status. The proposal also lists every skipped group and reason; the
 user can approve delegation, choose main-session handling, or give custom
 routing. Only minimal classification reads are allowed first. Declining or
 cancelling stops work, and routing approval does not itself approve a plan,

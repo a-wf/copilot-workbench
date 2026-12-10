@@ -2572,6 +2572,26 @@ refresh_model_routing() {
     return 0
   fi
 
+  echo -ne "${YELLOW}Model routing [Enter/r], advisory Fusion pools [w], cancel [q]: ${RESET}"
+  local refresh_choice=""
+  if ! model_refresh_read refresh_choice; then
+    return 0
+  fi
+  case "$refresh_choice" in
+    w|W)
+      echo -e "${DIM}Advisory pools are not an enforced whitelist; native settings and pins are not changed.${RESET}"
+      python3 "$MODEL_REFRESH_HELPER" fusion-update < /dev/tty || true
+      echo ""
+      pause_for_menu
+      return 0
+      ;;
+    ""|r|R) ;;
+    *)
+      echo -e "${DIM}Cancelled — nothing changed.${RESET}"
+      return 0
+      ;;
+  esac
+
   local -a propose_args=(propose --review)
   local draft_mode=true
   case "${COPILOT_MODEL_REFRESH_POLICY:-balanced}" in
