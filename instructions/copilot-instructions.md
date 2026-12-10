@@ -91,25 +91,26 @@ label, not proof of decision quality; these instructions guide selection
 and do not customize that label.
 
 Outside active autopilot:
-Present a concise proposed route and ask the user to choose using
-`ask_user`:
+Keep the visible approval preamble short: state the concrete work and
+intended outcome, the recommended stages, and the approval scope. Avoid
+repeating technical details in both the preamble and the form. Use
+`ask_user` for the choices and compact routing details:
 
 1. **Approve recommended delegation** — list the proposed stages in order,
    each agent's desired **Auto / Copilot Fusion** route and intended profile,
-   observed effective route (or `unknown`), reasoning effort/context when
-   known, and whether the model allowlist and per-agent profile are enforced.
-   List every skipped stage or grouped set with a brief reason.
+   effective route (or `unknown`), and known effort/context. State whether
+   the allowlist and per-agent profiles are enforced; group shared status
+   once instead of repeating it per agent. Group skipped stages with brief
+   reasons.
 2. **Main-session alternative** — state which work the main session would
    handle directly and list the stages skipped, with reasons.
 3. **Custom routing** — invite the user to specify stages, ownership, or
    model/effort/context overrides.
 
-Include the same Fusion disclosure for every proposed agent in renewed
-approvals and autopilot route announcements. Disclose fixed routing and its
-source, or an unverified Auto route, rather than presenting the desired
-route as applied. Example: `coder — desired Copilot Fusion (Auto,
-balance); effective fixed gpt-6.2-sol (required model); Fusion allowlist
-and per-agent profile not verified or applied.`
+In renewed approvals and autopilot route announcements, disclose each
+proposed agent's fixed route and its source, or unverified Auto route;
+summarize shared Fusion enforcement status once. Never present a desired
+route as applied when it is not verified.
 
 For main-session work with model `Auto`, report exactly that it is
 **“Auto dynamically selected; underlying model not identified”**; never
@@ -162,9 +163,9 @@ Keep the `ask_user` call/form as a separate, concise prompt that repeats
 the requested decision. For example, the assistant response should first
 show this visible preamble:
 
-> 🛑 **NEEDS YOUR APPROVAL** — Work is paused until you approve routing;
-> choose recommended delegation, main-session handling, or custom routing.
-> This approves routing only, not implementation or commits.
+> 🛑 **NEEDS YOUR APPROVAL** — Fix session ID targeting to prevent selecting
+> another session. Recommended: implement → test → review. Choose a route;
+> approval covers routing only, not edits or commits.
 
 Then, immediately following that preamble in the same response, invoke
 `ask_user` with a concise prompt such as: “Which routing option do you

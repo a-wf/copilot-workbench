@@ -117,6 +117,7 @@ RUN_REPORT_DIR=""
 RUN_USAGE_FILE=""
 REPORT_EXIT_CODE=""
 REPORT_SESSION_ID=""
+REPORT_RESUME_ID=""
 REPORT_LAUNCHED_EPOCH=""
 REPORT_ENDED_EPOCH=""
 # Stop flow (after `copilot` exits): exit status of the first INT/HUP/TERM
@@ -432,6 +433,7 @@ start_run_report() {
   RUN_REPORT_PENDING=false
   RUN_REPORT_DIR=""
   RUN_USAGE_FILE=""
+  REPORT_RESUME_ID="$session_id"
 
   local problem=""
   if [[ -z "$COPILOT_S_RUN_ID" ]]; then
@@ -489,8 +491,21 @@ start_run_report() {
 # identified. Never fatal.
 finalize_run_report() {
   [[ "$RUN_REPORT_PENDING" == "true" ]] || return 0
+  if [[ -n "$REPORT_SESSION_ID" ]] && ! valid_launch_target "$REPORT_SESSION_ID"; then
+    REPORT_SESSION_ID=""
+  fi
+  # A resume record contains its candidate at start time. The helper would
+  # link it even if the directory disappeared or could not be validated.
+  # Leave that record incomplete rather than attribute metrics to it.
+  if [[ -n "$REPORT_RESUME_ID" && -z "$REPORT_SESSION_ID" ]]; then
+    echo -e "${YELLOW}Warning: launch target could not be validated; the run report remains incomplete rather than linking an unverified session.${RESET}" >&2
+    return 0
+  fi
   RUN_REPORT_PENDING=false
-  local -a args=(finish --run-id "$COPILOT_S_RUN_ID" --exit-code "${REPORT_EXIT_CODE:-1}" --session-state-dir "$SESSION_STATE_DIR")
+  local -a args=(finish --run-id "$COPILOT_S_RUN_ID" --exit-code "${REPORT_EXIT_CODE:-1}")
+  # With no authoritative target, omit this directory so the helper cannot
+  # infer a session from an OTEL conversation id instead.
+  [[ -n "$REPORT_SESSION_ID" ]] && args+=(--session-state-dir "$SESSION_STATE_DIR")
   [[ -n "$REPORT_LAUNCHED_EPOCH" ]] && args+=(--launched-epoch "$REPORT_LAUNCHED_EPOCH")
   [[ -n "$REPORT_ENDED_EPOCH" ]] && args+=(--ended-epoch "$REPORT_ENDED_EPOCH")
   [[ -n "$REPORT_SESSION_ID" ]] && args+=(--session-id "$REPORT_SESSION_ID")
@@ -621,6 +636,14 @@ valid_session_index_field() {
 # `set -e` or reports success.
 save_session() {
   registry_lock || return 1
+  # A stop-time keep/rename may have waited while another launcher removed
+  # or replaced this session. Check the pinned target under the index lock,
+  # immediately before the read-modify-write.
+  if [[ -n "${BOUND_SESSION_ID:-}" ]] && ! valid_launch_target "$1"; then
+    registry_unlock
+    echo -e "${YELLOW}Launch target changed; no action applied.${RESET}" >&2
+    return 2
+  fi
   local rc=0
   save_session_unlocked "$@" || rc=$?
   registry_unlock
@@ -754,74 +777,219 @@ refresh_session_names() {
   fi
 }
 
-# Snapshot all visible entries before launch, including non-directories.
-# Bash's %q keeps each name on one line without ever evaluating it. A name
-# with unusual characters still participates in ambiguity detection.
-snapshot_session_entries() {
-  local entry
-  if [[ ! -d "$SESSION_STATE_DIR" ]]; then
-    [[ ! -e "$SESSION_STATE_DIR" && ! -L "$SESSION_STATE_DIR" ]]
+# A target is derived from launch arguments, never from a directory scan.
+# Check the exact directory and workspace before any target-specific action.
+valid_launch_target() {
+  local id="${1:-}" dir line value id_count=0
+  [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && ${#id} -le 200 ]] || return 1
+  if [[ -n "${BOUND_SESSION_ID:-}" ]]; then
+    [[ "$id" == "$BOUND_SESSION_ID" ]] || return 1
+    local identity
+    identity=$(bound_launch_identity "$id") || return 1
+    # A resumed session may legitimately rewrite workspace.yaml while
+    # Copilot runs. Pin the directory before launch, then freeze the
+    # workspace identity once Copilot exits.
+    [[ -z "$BOUND_WORKSPACE_ID" || "$identity" == "$BOUND_WORKSPACE_ID" ]]
     return
   fi
-  [[ -r "$SESSION_STATE_DIR" && -x "$SESSION_STATE_DIR" ]] || return 1
-  for entry in "$SESSION_STATE_DIR"/*; do
-    [[ -e "$entry" || -L "$entry" ]] || continue
-    printf '%q\n' "${entry##*/}" || return 1
-  done
+  dir="$SESSION_STATE_DIR/$id"
+  [[ -d "$dir" && ! -L "$dir" && -f "$dir/workspace.yaml" && ! -L "$dir/workspace.yaml" && -r "$dir/workspace.yaml" ]] || return 1
+  # Older workspace files may omit id. If one is present, it must agree
+  # with the exact launch target and must not be duplicated.
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == id:* ]] || continue
+    id_count=$((id_count + 1))
+    [[ $id_count -eq 1 ]] || return 1
+    value="${line#id:}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    [[ "$value" == "$id" || "$value" == "\"$id\"" || "$value" == "'$id'" ]] || return 1
+  done < "$dir/workspace.yaml" || return 1
   return 0
 }
 
-# Fill run_copilot's new_session_dirs in glob order. Compare all entries
-# in one pass and return array indexes so escaped names need no decoding.
-# The read-only scan ignores the stop flow's signals, so a Ctrl-C or
-# hangup right after `copilot` exits can't make it fail.
-scan_new_session_dirs() {
-  local before_entries="$1" indexes i dir
-  local -a dirs=("$SESSION_STATE_DIR"/*/)
-  indexes=$(
-    trap '' INT QUIT HUP TERM
-    {
-      printf '%s\n\n' "$before_entries" || return 1
-      for (( i=0; i<${#dirs[@]}; i++ )); do
-        [[ -d "${dirs[i]}" ]] || continue
-        dir="${dirs[i]%/}"
-        printf '%s\t%q\n' "$i" "${dir##*/}" || return 1
-      done
-    } | LC_ALL=C awk -F '\t' '
-        $0 == "" { after = 1; next }
-        !after { before[":" $0] = 1; next }
-        !((":" $2) in before) { print $1 }
-      '
-  ) || return 1
-  [[ -n "$indexes" ]] || return 0
-  while IFS= read -r i; do
-    new_session_dirs+=("${dirs[i]}")
-  done <<< "$indexes"
+# Pin an existing launch target. For a resume this is called before Copilot
+# starts; for a newly created session it is called after Copilot exits.
+bind_launch_target() {
+  local id="${1:-}"
+  [[ -z "$BOUND_SESSION_ID" ]] || return 1
+  valid_launch_target "$id" || return 1
+  if ! { exec 6<"$SESSION_STATE_DIR" 7<"$SESSION_STATE_DIR/$id"; } 2>/dev/null; then
+    exec 6<&- 7<&-
+    return 1
+  fi
+  BOUND_SESSION_ID="$id"
+  if ! bound_launch_identity "$id" >/dev/null; then
+    BOUND_SESSION_ID=""
+    exec 6<&- 7<&-
+    return 1
+  fi
   return 0
 }
 
-# The stop flow takes the first new directory in this cwd, even when
-# other new directories appeared. Only read workspace metadata, not events.
-detect_new_session() {
-  local dir id yaml line cwd
-  for dir in "$@"; do
-    yaml="${dir}workspace.yaml"
-    [[ -f "$yaml" ]] || continue
-    cwd=""
-    while IFS= read -r line || [[ -n "$line" ]]; do
-      [[ "$line" == cwd:* ]] || continue
-      line="${line#cwd:}"
-      cwd+="${line#"${line%%[! ]*}"}"$'\n'
-    done 2>/dev/null < "$yaml" || continue
-    # Match the old grep/sed result after command substitution stripped
-    # trailing newlines, including any empty cwd fields at the end.
-    if [[ "${cwd%"${cwd##*[!$'\n']}"}" == "$PWD" ]]; then
-      id="${dir%/}"
-      printf '%s\n' "${id##*/}"
-      return 0
-    fi
-  done
-  return 1
+# Descriptors 6 and 7 pin the state and target directories through launch,
+# prompt and reports. Compare path entries without following symlinks, and
+# verify the workspace via an O_NOFOLLOW open.
+bound_launch_identity() {
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 -c '
+import os, stat, sys
+root, sid = sys.argv[1:]
+def same(a, b):
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+try:
+    root_fd, target_fd = 6, 7
+    root_st = os.fstat(root_fd)
+    target_st = os.fstat(target_fd)
+    if not stat.S_ISDIR(root_st.st_mode) or not stat.S_ISDIR(target_st.st_mode):
+        sys.exit(1)
+    if not same(root_st, os.stat(root, follow_symlinks=False)):
+        sys.exit(1)
+    entry = os.stat(sid, dir_fd=root_fd, follow_symlinks=False)
+    if not stat.S_ISDIR(entry.st_mode) or not same(target_st, entry):
+        sys.exit(1)
+    fd = os.open("workspace.yaml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=target_fd)
+    with os.fdopen(fd, "rb") as f:
+        ws = os.fstat(f.fileno())
+        ws_entry = os.stat("workspace.yaml", dir_fd=target_fd, follow_symlinks=False)
+        if not stat.S_ISREG(ws.st_mode) or not same(ws, ws_entry):
+            sys.exit(1)
+        ids = [line[3:].strip() for line in f if line.startswith(b"id:")]
+        if not same(ws, os.stat("workspace.yaml", dir_fd=target_fd, follow_symlinks=False)):
+            sys.exit(1)
+    expected = os.fsencode(sid)
+    if len(ids) > 1 or (ids and ids[0] not in (expected, b"\"" + expected + b"\"", b"\x27" + expected + b"\x27")):
+        sys.exit(1)
+    print("%s:%s:%s" % (ws.st_dev, ws.st_ino, ws.st_ctime_ns))
+except (OSError, ValueError, AttributeError):
+    sys.exit(1)
+' "$SESSION_STATE_DIR" "$1"
+}
+
+# Move the bound directory into a private same-filesystem staging directory,
+# then recheck its inode before deleting it. If the source was exchanged
+# during the move, restore it without overwriting another session; never
+# delete the exchanged directory.
+delete_bound_launch_target() {
+  python3 -c '
+import importlib.util, os, secrets, stat, sys
+root, sid, expected_ws, helper = sys.argv[1:]
+root_fd, target_fd = 6, 7
+stage = None
+stage_fd = None
+moved = False
+moved_identity = None
+deletion_started = False
+def same(a, b):
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+def empty_bound_dir(fd):
+    # Descend relative to the already-open directory, never through a
+    # symlink or an unchecked replacement directory.
+    with os.scandir(fd) as entries:
+        for item in entries:
+            name = item.name
+            before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(before.st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    if not same(before, os.fstat(child)):
+                        raise RuntimeError("session contents changed during deletion")
+                    empty_bound_dir(child)
+                    after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if not stat.S_ISDIR(after.st_mode) or not same(before, after):
+                        raise RuntimeError("session contents changed during deletion")
+                    os.rmdir(name, dir_fd=fd)
+                finally:
+                    os.close(child)
+            else:
+                os.unlink(name, dir_fd=fd)
+try:
+    spec = importlib.util.spec_from_file_location("copilot_s_cleanup_rename", helper)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("safe rename helper is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module._no_replace_rename_func()
+    root_st, target_st = os.fstat(root_fd), os.fstat(target_fd)
+    if not same(root_st, os.stat(root, follow_symlinks=False)):
+        raise RuntimeError("session-state directory changed")
+    entry = os.stat(sid, dir_fd=root_fd, follow_symlinks=False)
+    if not stat.S_ISDIR(entry.st_mode) or not same(target_st, entry):
+        raise RuntimeError("launch target changed")
+    for _ in range(10):
+        stage = ".copilot-s-delete-" + secrets.token_hex(16)
+        try:
+            os.mkdir(stage, 0o700, dir_fd=root_fd)
+            break
+        except FileExistsError:
+            stage = None
+    if stage is None:
+        raise RuntimeError("could not create private staging directory")
+    stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+    module.rename_noreplace_at(root_fd, sid, stage_fd, "target")
+    moved = True
+    entry = os.stat("target", dir_fd=stage_fd, follow_symlinks=False)
+    moved_identity = (entry.st_dev, entry.st_ino, stat.S_IFMT(entry.st_mode))
+    if not stat.S_ISDIR(entry.st_mode) or not same(target_st, entry):
+        raise RuntimeError("launch target changed during move")
+    wfd = os.open("workspace.yaml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=target_fd)
+    try:
+        ws = os.fstat(wfd)
+        actual_ws = "%s:%s:%s" % (ws.st_dev, ws.st_ino, ws.st_ctime_ns)
+        if not stat.S_ISREG(ws.st_mode) or actual_ws != expected_ws:
+            raise RuntimeError("launch target workspace changed")
+    finally:
+        os.close(wfd)
+    entry = os.stat("target", dir_fd=stage_fd, follow_symlinks=False)
+    if not stat.S_ISDIR(entry.st_mode) or not same(target_st, entry):
+        raise RuntimeError("launch target changed before deletion")
+    deletion_started = True
+    empty_bound_dir(target_fd)
+    entry = os.stat("target", dir_fd=stage_fd, follow_symlinks=False)
+    if not stat.S_ISDIR(entry.st_mode) or not same(target_st, entry):
+        raise RuntimeError("launch target changed during deletion")
+    os.rmdir("target", dir_fd=stage_fd)
+    moved = False
+except Exception as exc:
+    if moved:
+        try:
+            entry = os.stat("target", dir_fd=stage_fd, follow_symlinks=False)
+            if moved_identity is None or moved_identity != (entry.st_dev, entry.st_ino, stat.S_IFMT(entry.st_mode)):
+                raise RuntimeError("staged target changed")
+            module.rename_noreplace_at(stage_fd, "target", root_fd, sid)
+            moved = False
+        except Exception:
+            print("Staged entry could not be safely restored; inspect %s/%s/target for manual recovery. No other path was overwritten." % (root, stage), file=sys.stderr)
+    if deletion_started:
+        print("Warning: deletion began; session contents may already have been deleted, even if the directory was restored.", file=sys.stderr)
+    print("Session not deleted: %s" % exc, file=sys.stderr)
+    sys.exit(1)
+finally:
+    if stage_fd is not None:
+        os.close(stage_fd)
+    if stage is not None and not moved:
+        try:
+            os.rmdir(stage, dir_fd=root_fd)
+        except OSError:
+            pass
+' "$SESSION_STATE_DIR" "$1" "$BOUND_WORKSPACE_ID" "$SCRIPT_DIR/copilot-session-cleanup.py"
+}
+
+# Refuse a generated ID already present in either the session-state tree or
+# the wrapper's index. An unreadable index is not evidence of uniqueness.
+fresh_launch_id_available() {
+  local id="$1"
+  if [[ -d "$SESSION_STATE_DIR" ]]; then
+    [[ -r "$SESSION_STATE_DIR" && -x "$SESSION_STATE_DIR" ]] || return 1
+  else
+    [[ ! -e "$SESSION_STATE_DIR" && ! -L "$SESSION_STATE_DIR" ]] || return 1
+  fi
+  [[ ! -e "$SESSION_STATE_DIR/$id" && ! -L "$SESSION_STATE_DIR/$id" ]] || return 1
+  if [[ -e "$SESSIONS_FILE" || -L "$SESSIONS_FILE" ]]; then
+    [[ -f "$SESSIONS_FILE" && -r "$SESSIONS_FILE" ]] || return 1
+    awk -F '|' -v id="$id" '$1 == id { found = 1 } END { exit found ? 1 : 0 }' "$SESSIONS_FILE" || return 1
+  fi
+  return 0
 }
 
 # --- Warn that a brand-new run's session was not enrolled for metrics ---
@@ -834,9 +1002,9 @@ warn_context_not_enrolled() {
 # --- Show (and record) context metrics when a session stops ---
 #   $1 = session id, $2 = mode, $3 = epoch just before `copilot` launched
 # Modes:
-#   enroll    - brand-new session created by this copilot-s run, detected
-#               unambiguously: create its sidecar, then show metrics.
-#   ambiguous - warn, record nothing; the stop flow can still have a match.
+#   enroll    - brand-new session with an assigned launch ID: create its
+#               sidecar after the helper's cwd/time checks, then show metrics.
+#   ambiguous - warn, record nothing.
 #   update    - anything else (resume): refresh + show ONLY if the session
 #               already has a sidecar; legacy sessions are left untouched
 #               (no helper process, no events scan, no output).
@@ -1373,12 +1541,12 @@ run_stop_reports() {
       if [[ -n "$out_file" ]]; then
         exec >>"$out_file" 2>&1 || true
       fi
-      if [[ -n "$session_id" && -d "$SESSION_STATE_DIR/$session_id" ]]; then
+      if valid_launch_target "$session_id"; then
         update_task_report "$session_id" "$task_id" || true
       fi
       finalize_run_report || true
       if [[ -n "$session_id" && "$metrics_mode" != "ambiguous" && "$metrics_mode" != "unverified" \
-            && -d "$SESSION_STATE_DIR/$session_id" ]]; then
+            ]] && valid_launch_target "$session_id"; then
         show_session_context_metrics "$session_id" "$metrics_mode" "$started_epoch" || true
       fi
       exit 0
@@ -1427,7 +1595,17 @@ post_session() {
   local metrics_mode="${3:-update}"
   local started_epoch="${4:-}"
   local session_dir="$SESSION_STATE_DIR/$session_id"
-  if [[ -z "$session_id" || "$session_id" == */* || "$session_id" == . || "$session_id" == .. || ! -d "$session_dir" ]]; then
+  # A resumed target is already pinned from before launch. A new session
+  # can only be pinned once its assigned directory has been created.
+  if [[ -n "$session_id" && -z "$BOUND_SESSION_ID" ]]; then
+    bind_launch_target "$session_id" || true
+  fi
+  if [[ -n "$session_id" && "$session_id" == "$BOUND_SESSION_ID" ]]; then
+    BOUND_WORKSPACE_ID=$(bound_launch_identity "$session_id") || BOUND_WORKSPACE_ID=""
+  fi
+  if [[ -z "$BOUND_WORKSPACE_ID" ]] || ! valid_launch_target "$session_id"; then
+    REPORT_SESSION_ID=""
+    echo -e "${YELLOW}Launch target unavailable or unverified; skipping keep/rename/delete and target-specific metrics.${RESET}" >&2
     if [[ "$RUN_REPORT_PENDING" == "true" ]]; then
       run_stop_reports "" "" "" "" || true
     fi
@@ -1435,7 +1613,7 @@ post_session() {
     return 0
   fi
 
-  local action="" new_name="" display_name=""
+  local action="" new_name="" display_name="" save_rc=0
   if [[ -z "$STOP_SIGNAL_STATUS" ]]; then
     # Prefer the saved or workspace title, without opening events.jsonl.
     if [[ -f "$SESSIONS_FILE" ]]; then
@@ -1448,17 +1626,15 @@ post_session() {
     fi
 
     echo ""
-    echo -e "${BOLD}Session:${RESET} ${display_name:-unnamed}  ${DIM}[${session_id:0:8}…]${RESET}"
-    # Warn before the choice: the session offered here may not be the one
-    # this run created (e.g. a concurrent one), so it must not be deleted
-    # without notice.
+    echo -e "${BOLD}Launch target:${RESET} ${display_name:-unnamed}  [${session_id}]"
+    echo -e "  ${DIM}This is the session selected at launch, not necessarily the final active session (e.g. after /resume).${RESET}"
     if [[ "$metrics_mode" == "ambiguous" ]]; then
       warn_context_not_enrolled
     elif [[ "$metrics_mode" == "enroll" ]] && ! context_enroll_precheck "$session_id" "$started_epoch"; then
       # Already warned; don't repeat the check (and warning) after the choice.
       metrics_mode="unverified"
     fi
-    echo -ne "  ${GREEN}k)${RESET} Keep  ${YELLOW}r)${RESET} Rename  ${RED}d)${RESET} Delete  ${DIM}[K/r/d]:${RESET} "
+    echo -ne "  ${GREEN}k)${RESET} Keep launch target  ${YELLOW}r)${RESET} Rename launch target  ${RED}d)${RESET} Delete launch target  ${DIM}[K/r/d]:${RESET} "
     post_session_prompt_read action
     if [[ -z "$STOP_SIGNAL_STATUS" && "$action" == [rR] ]]; then
       echo -ne "${YELLOW}New name: ${RESET}"
@@ -1475,13 +1651,18 @@ post_session() {
   # Ingest, then finish, then context metrics, all before the choice (in
   # particular Delete) is applied, while the session still exists.
   local reports_ok=true
-  run_stop_reports "$session_id" "$task_id" "$metrics_mode" "$started_epoch" || reports_ok=false
+  if valid_launch_target "$session_id"; then
+    run_stop_reports "$session_id" "$task_id" "$metrics_mode" "$started_epoch" || reports_ok=false
+  else
+    REPORT_SESSION_ID=""
+    run_stop_reports "" "" "" "" || reports_ok=false
+  fi
   stop_flow_end "Interrupted — no keep/rename/delete choice was applied; the session was left as it is."
   if [[ "$reports_ok" == "false" ]]; then
     echo -e "${YELLOW}No keep/rename/delete choice was applied; the session was left as it is.${RESET}" >&2
     return 0
   fi
-  if [[ ! -d "$session_dir" ]]; then
+  if ! valid_launch_target "$session_id"; then
     echo -e "${YELLOW}Session directory is no longer available; no action applied.${RESET}" >&2
     return 0
   fi
@@ -1501,8 +1682,17 @@ post_session() {
         echo -e "${YELLOW}Session not deleted (session list busy). Delete it later from the menu.${RESET}"
         return 0
       fi
+      if ! valid_launch_target "$session_id"; then
+        registry_unlock
+        echo -e "${YELLOW}Launch target changed; no action applied.${RESET}" >&2
+        return 0
+      fi
+      if ! delete_bound_launch_target "$session_id"; then
+        registry_unlock
+        return 0
+      fi
       # Remove from sessions file
-      if [[ -f "$SESSIONS_FILE" ]]; then
+      if [[ "$REGISTRY_LOCK_HELD" == "true" && -f "$SESSIONS_FILE" ]]; then
         local tmp
         tmp=$(mktemp)
         while IFS='|' read -r eid ename ets ecwd; do
@@ -1512,28 +1702,40 @@ post_session() {
           fi
         done < "$SESSIONS_FILE" > "$tmp"
         mv "$tmp" "$SESSIONS_FILE"
-        registry_unlock
       fi
-      # Remove from disk
-      rm -rf "$session_dir"
+      registry_unlock
       echo -e "${RED}Session deleted.${RESET}"
       ;;
     r|R)
+      if ! valid_launch_target "$session_id"; then
+        echo -e "${YELLOW}Launch target changed; no action applied.${RESET}" >&2
+        return 0
+      fi
       if [[ -n "$new_name" ]]; then
         display_name="$new_name"
       fi
       if save_session "$session_id" "$display_name" "$created_at" "$cwd" "true"; then
         echo -e "${GREEN}Session saved:${RESET} ${display_name} ${DIM}[${session_id:0:8}…]${RESET}"
       else
-        echo -e "${YELLOW}Session kept, but the new name was NOT saved (the session list file was not replaced). Rename it later from the menu.${RESET} ${DIM}[${session_id:0:8}…]${RESET}"
+        save_rc=$?
+        if [[ $save_rc -ne 2 ]]; then
+          echo -e "${YELLOW}Session kept, but the new name was NOT saved (the session list file was not replaced). Rename it later from the menu.${RESET} ${DIM}[${session_id:0:8}…]${RESET}"
+        fi
       fi
       ;;
     *)
+      if ! valid_launch_target "$session_id"; then
+        echo -e "${YELLOW}Launch target changed; no action applied.${RESET}" >&2
+        return 0
+      fi
       # Keep with current name (default)
       if save_session "$session_id" "$display_name" "$created_at" "$cwd"; then
         echo -e "${GREEN}Session kept:${RESET} ${display_name} ${DIM}[${session_id:0:8}…]${RESET}"
       else
-        echo -e "${YELLOW}Session kept, but its session-list entry was NOT updated (it is re-imported on a later listing).${RESET} ${DIM}[${session_id:0:8}…]${RESET}"
+        save_rc=$?
+        if [[ $save_rc -ne 2 ]]; then
+          echo -e "${YELLOW}Session kept, but its session-list entry was NOT updated (it is re-imported on a later listing).${RESET} ${DIM}[${session_id:0:8}…]${RESET}"
+        fi
       fi
       ;;
   esac
@@ -1567,9 +1769,11 @@ run_copilot() {
   # them. Keep the end marker and its positional remainder untouched.
   local -a copilot_args=() positional_args=()
   local caller_names_session=false caller_selects_session=false caller_usage_file=false
+  local identity_unsafe_mode=false selector_count=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --)
+        [[ $# -le 1 ]] || identity_unsafe_mode=true
         positional_args=("$@")
         break
         ;;
@@ -1612,14 +1816,15 @@ run_copilot() {
         copilot_args+=("$1")
         shift
         ;;
-      --resume|-r|--resume=*|-r?*|--continue|--session-id|--session-id=*|--connect|--connect=*)
+      --resume|-r|--resume=*|-r?*|--continue|--continue=*|--session-id|--session-id=*|--connect|--connect=*)
         # These can select an existing session. Leave them untouched and
         # never add a prompted new-session name to a caller-selected session.
         caller_selects_session=true
+        selector_count=$((selector_count + 1))
         if [[ "$1" == "--session-id" ]]; then
           copilot_args+=("$1")
           shift
-          if [[ $# -gt 0 && "$1" != "--" ]]; then
+          if [[ $# -gt 0 && "$1" != -* ]]; then
             copilot_args+=("$1")
             shift
           fi
@@ -1628,11 +1833,27 @@ run_copilot() {
         copilot_args+=("$1")
         shift
         ;;
+      --prompt|-p)
+        # Do not impose an interactive session ID on prompt-mode launches.
+        identity_unsafe_mode=true
+        copilot_args+=("$1")
+        shift
+        if [[ $# -gt 0 && "$1" != "--" ]]; then
+          copilot_args+=("$1")
+          shift
+        fi
+        ;;
+      --prompt=*|-p?*|--acp|--acp=*|--trust-folder|--trust-folder=*)
+        identity_unsafe_mode=true
+        copilot_args+=("$1")
+        shift
+        ;;
       *)
         local takes_value=false
         if copilot_option_takes_value "$1"; then
           takes_value=true
         fi
+        [[ "$1" == -* ]] || identity_unsafe_mode=true
         copilot_args+=("$1")
         shift
         if [[ "$takes_value" == "true" && $# -gt 0 && "$1" != "--" ]]; then
@@ -1642,10 +1863,23 @@ run_copilot() {
         ;;
     esac
   done
+  if [[ $selector_count -gt 1 ]]; then
+    echo -e "${YELLOW}Conflicting session selectors were supplied; Copilot was not launched. Choose a single selector.${RESET}" >&2
+    return 0
+  fi
   copilot_args+=(--model auto --auto-tier balance)
 
+  # A caller selector takes precedence over a menu choice. Do not inject a
+  # second selector or claim the menu choice was the actual launch target.
+  local report_resume_id="$session_id"
+  if [[ "$caller_selects_session" == "true" ]]; then
+    report_resume_id=""
+    if [[ -n "$session_id" ]]; then
+      echo -e "${YELLOW}Caller session selector takes precedence over the menu selection; the launch target will not be assumed.${RESET}" >&2
+    fi
+  fi
   # Per-launch session report (never blocks the launch).
-  start_run_report "$session_id" "$caller_selects_session" "$caller_usage_file"
+  start_run_report "$report_resume_id" "$caller_selects_session" "$caller_usage_file"
   if [[ "$RUN_REPORT_PENDING" == "true" && -n "$RUN_USAGE_FILE" ]]; then
     copilot_args+=(--usage-output-file "$RUN_USAGE_FILE")
   fi
@@ -1664,6 +1898,26 @@ run_copilot() {
       copilot_args+=("--name=$session_name")
     fi
   fi
+  # A random, previously absent UUID is authoritative for an ordinary new
+  # interactive launch. Preserve caller selectors and modes whose session
+  # semantics are not established instead of injecting another selector.
+  local launch_target="" launch_kind="" generated_id=""
+  local BOUND_SESSION_ID="" BOUND_WORKSPACE_ID=""
+  if [[ "$caller_selects_session" == "false" && -n "$session_id" ]]; then
+    launch_target="$session_id"
+    launch_kind="resume"
+    if ! bind_launch_target "$launch_target"; then
+      # Still pass the user's resume choice to Copilot, but never infer a
+      # post-session target from a directory that appears later.
+      launch_target=""
+    fi
+  elif [[ "$caller_selects_session" == "false" && "$identity_unsafe_mode" == "false" ]]; then
+    if generated_id=$(gen_run_id) && fresh_launch_id_available "$generated_id"; then
+      launch_target="$generated_id"
+      launch_kind="new"
+      copilot_args+=(--session-id "$generated_id")
+    fi
+  fi
   copilot_args+=("${positional_args[@]}")
 
   # Resolve which task this run's usage should be attributed to,
@@ -1672,11 +1926,7 @@ run_copilot() {
   local task_id
   task_id=$(resolve_task_id "$session_id")
 
-  # The stop flow prefers a matching new directory even on a menu resume.
-  local before_entries="" snapshot_ok=true
-  before_entries=$(snapshot_session_entries) || snapshot_ok=false
-
-  # Launch time, used to sanity-check that a detected brand-new session was
+  # Launch time, used to sanity-check that an assigned brand-new session was
   # really created by this run before enrolling it for context metrics.
   local started_epoch
   started_epoch=$(date +%s)
@@ -1691,7 +1941,7 @@ run_copilot() {
   local copilot_rc=0
   if [[ -n "$STOP_SIGNAL_STATUS" ]]; then
     copilot_rc="$STOP_SIGNAL_STATUS"
-  elif [[ -n "$session_id" ]]; then
+  elif [[ -n "$session_id" && "$caller_selects_session" == "false" ]]; then
     copilot --resume="$session_id" "${copilot_args[@]}" || copilot_rc=$?
   else
     copilot "${copilot_args[@]}" || copilot_rc=$?
@@ -1704,56 +1954,15 @@ run_copilot() {
 
   flush_stdin
 
-  local -a new_session_dirs=()
-  local detected_id="" enroll_rc=2 scan_ok=false attempt
-  if [[ "$snapshot_ok" == "true" ]]; then
-    # The scan ignores signals itself; also retry (it is read-only) if one
-    # arrived before it could, so a new session is never missed for that.
-    # shellcheck disable=SC2034  # loop counter only
-    for attempt in 1 2 3; do
-      new_session_dirs=()
-      if scan_new_session_dirs "$before_entries"; then
-        scan_ok=true
-        break
-      fi
-      [[ -n "$STOP_SIGNAL_STATUS" ]] || break
-    done
+  local metrics_mode="update"
+  REPORT_SESSION_ID=""
+  if valid_launch_target "$launch_target"; then
+    REPORT_SESSION_ID="$launch_target"
+    [[ "$launch_kind" != "new" ]] || metrics_mode="enroll"
+  else
+    launch_target=""
   fi
-  if [[ "$scan_ok" == "true" ]]; then
-    if [[ ${#new_session_dirs[@]} -eq 0 ]]; then
-      enroll_rc=1
-    else
-      local detect_rc
-      # shellcheck disable=SC2034  # loop counter only
-      for attempt in 1 2 3; do
-        detect_rc=0
-        detected_id=$(trap '' INT QUIT HUP TERM; detect_new_session "${new_session_dirs[@]}") || detect_rc=$?
-        # 1 = no match; anything else non-zero means it was interrupted.
-        [[ $detect_rc -gt 1 && -n "$STOP_SIGNAL_STATUS" ]] || break
-      done
-      # Strict enrollment/report candidate: exactly one new directory total,
-      # not merely one of several new directories matching this cwd.
-      if [[ ${#new_session_dirs[@]} -eq 1 && -n "$detected_id" ]]; then
-        enroll_rc=0
-      fi
-    fi
-  fi
-
-  local final_id="${detected_id:-$session_id}" metrics_mode="update"
-  if [[ -z "$session_id" ]]; then
-    if [[ $enroll_rc -eq 0 ]]; then
-      metrics_mode="enroll"
-      # Never link the run report from the permissive stop-flow match.
-      # The helper cross-checks this candidate against the launch's OTEL.
-      REPORT_SESSION_ID="$detected_id"
-    elif [[ $enroll_rc -ne 1 ]]; then
-      metrics_mode="ambiguous"
-    fi
-  fi
-  if [[ -z "$final_id" && "$metrics_mode" == "ambiguous" ]]; then
-    warn_context_not_enrolled
-  fi
-  post_session "$final_id" "$task_id" "$metrics_mode" "$started_epoch"
+  post_session "$launch_target" "$task_id" "$metrics_mode" "$started_epoch"
   exit 0
 }
 
@@ -3177,7 +3386,9 @@ ${BOLD}Features:${RESET}
     else cancels). Shipped defaults are never edited; your own /subagents
     values are never overwritten. Undo with:
     copilot-model-refresh.py reset --yes
-  - Prompts to keep/rename/delete a session when \`copilot\` exits
+  - On exit, prompts to keep/rename/delete the verified launch target by
+    its full ID; an in-session switch may make another session active.
+    Unknown targets are left untouched.
   - For sessions created by copilot-s from now on: shows the context fill
     last observed before a compaction and the successful compaction count
     on exit and in the session list (older sessions are never scanned)

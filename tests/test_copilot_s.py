@@ -25,6 +25,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import select
 import signal
 import shutil
@@ -638,7 +639,7 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
         with open(copilot, "w", encoding="utf-8") as f:
             f.write(
                 "#!%s\n"
-                "import datetime, json, os, pathlib, sys\n"
+                "import datetime, json, os, pathlib, shutil, sys\n"
                 "with open(os.environ['COPILOT_LOG'], 'w', encoding='utf-8') as log:\n"
                 "    json.dump(sys.argv[1:], log)\n"
                 "def option_value(long_flag, short_flag=None):\n"
@@ -668,6 +669,9 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
                 "launched_directory = None\n"
                 "if mode in ('new', 'multiple'):\n"
                 "    session_ids = os.environ.get('FAKE_SESSION_IDS', 'fresh-session').split(',')\n"
+                "    assigned = option_value('--session-id')\n"
+                "    if assigned:\n"
+                "        session_ids[0] = assigned\n"
                 "    for index, session_id in enumerate(session_ids):\n"
                 "        directory = root / session_id\n"
                 "        if directory.is_file():\n"
@@ -694,7 +698,7 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
                 "    lines = [line for line in workspace.read_text(encoding='utf-8').splitlines()\n"
                 "             if not line.startswith('name:')]\n"
                 "    workspace.write_text('\\n'.join(lines) + '\\nname: ' + title + '\\n', encoding='utf-8')\n"
-                "if launched_directory is not None:\n"
+                "if launched_directory is not None and not os.environ.get('FAKE_NO_TOUCH'):\n"
                 "    if name is not None:\n"
                 "        set_title(launched_directory, name)\n"
                 "    title = next(line[6:] for line in (launched_directory / 'workspace.yaml').read_text(\n"
@@ -702,6 +706,11 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
                 "    print('FAKE_COPILOT_TITLE: ' + json.dumps(title), flush=True)\n"
                 "    if 'FAKE_RENAME_TO' in os.environ:\n"
                 "        set_title(launched_directory, os.environ['FAKE_RENAME_TO'])\n"
+                "    if os.environ.get('FAKE_REPLACE_WORKSPACE'):\n"
+                "        workspace = launched_directory / 'workspace.yaml'\n"
+                "        replacement = launched_directory / 'workspace.replacement'\n"
+                "        replacement.write_bytes(workspace.read_bytes())\n"
+                "        replacement.replace(workspace)\n"
                 "    if 'FAKE_FIRST_MESSAGE' in os.environ:\n"
                 "        workspace = launched_directory / 'workspace.yaml'\n"
                 "        workspace.write_text(''.join(line for line in workspace.read_text().splitlines(True)\n"
@@ -723,6 +732,13 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
                 "                               'gen_ai.response.model': 'gpt-6-luna',\n"
                 "                               'gen_ai.usage.input_tokens': 47, 'gen_ai.usage.output_tokens': 3}}\n"
                 "        pathlib.Path(os.environ['COPILOT_OTEL_FILE_EXPORTER_PATH']).write_text(json.dumps(span) + '\\n')\n"
+                "if os.environ.get('FAKE_SWITCH_SESSION'):\n"
+                "    print('FAKE_ACTIVE_AFTER_RESUME: ' + os.environ['FAKE_SWITCH_SESSION'], flush=True)\n"
+                "if os.environ.get('FAKE_HIDE_BEFORE_EXIT') and launched_directory is not None:\n"
+                "    launched_directory.rename(pathlib.Path(os.environ['HOME']) / 'moved-before-exit')\n"
+                "if os.environ.get('FAKE_SWAP_WITH') and launched_directory is not None:\n"
+                "    launched_directory.rename(pathlib.Path(os.environ['HOME']) / 'launch-original')\n"
+                "    shutil.copytree(root / os.environ['FAKE_SWAP_WITH'], launched_directory)\n"
                 "sys.exit(int(os.environ.get('FAKE_COPILOT_EXIT', '0')))\n"
                 % sys.executable
             )
@@ -892,7 +908,24 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
 
     def _copilot_args(self):
         with open(self.copilot_log, encoding="utf-8") as f:
-            return without_generated_usage_file(self, json.load(f), self.home)
+            args = without_generated_usage_file(self, json.load(f), self.home)
+        # Older naming/forwarding assertions do not concern the generated ID.
+        # Dedicated identity tests assert the unmodified argv and actual path.
+        if "--session-id" in args:
+            i = args.index("--session-id")
+            if i + 1 < len(args) and re.fullmatch(
+                r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", args[i + 1]
+            ):
+                del args[i:i + 2]
+        return args
+
+    def _assigned_id(self):
+        with open(self.copilot_log, encoding="utf-8") as f:
+            args = json.load(f)
+        if "--session-id" not in args:
+            return None
+        i = args.index("--session-id")
+        return args[i + 1] if i + 1 < len(args) else None
 
     def _native_name(self, session_id):
         with open(
@@ -932,7 +965,8 @@ class TestContextMetricsSessionManager(BaseHomeTestCase):
         return record
 
     @contextmanager
-    def _quit_report_gates(self, *commands, fail="", interrupt_after_finish=False):
+    def _quit_report_gates(self, *commands, fail="", interrupt_after_finish=False,
+                           interrupt_every_finish=False):
         """Wrap the real reporters; the test controls when each can proceed."""
         observer = Path(self.home, "gated-report.py")
         observer.write_text(
@@ -963,7 +997,8 @@ except SystemExit as result:
     if result.code not in (None, 0):
         raise
 checkpoint = home / "first-finalized-run.json"
-if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and not checkpoint.exists():
+if command == "finish" and (os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "always" or
+                            (os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and not checkpoint.exists())):
     # Kill only the report worker, after the real writer has returned.
     launcher = int(os.environ["QUIT_TEST_LAUNCHER_PID"])
     assert os.getpgid(0) == launcher
@@ -975,7 +1010,8 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         worker = parent
     assert worker > 1 and worker != launcher and os.getpgid(worker) == launcher
     [record] = (home / ".copilot/session-reports/runs").glob("*/run.json")
-    checkpoint.write_bytes(record.read_bytes())
+    if not checkpoint.exists():
+        checkpoint.write_bytes(record.read_bytes())
     os.kill(worker, signal.SIGKILL)
 """,
             encoding="utf-8",
@@ -997,10 +1033,12 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                 "QUIT_TEST_TASK_REPORT": TASK_HELPER,
                 "QUIT_TEST_SESSION_REPORT": SESSION_REPORT_HELPER,
                 "QUIT_TEST_FAIL": fail,
-                "QUIT_TEST_INTERRUPT_FINISH": str(int(interrupt_after_finish)),
+                "QUIT_TEST_INTERRUPT_FINISH": (
+                    "always" if interrupt_every_finish else str(int(interrupt_after_finish))
+                ),
             }, release
 
-    def _gate_quit_shell_command(self, utility, stage, argv_prefix):
+    def _gate_quit_shell_command(self, utility, stage, argv_prefix, *, after_launch=False):
         """Block only the matching invocation; pass all others through."""
         shim = Path(self.fake_bin, utility)
         real = shutil.which(utility, path="/usr/bin:/bin")
@@ -1009,13 +1047,83 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
             f"#!{sys.executable}\n"
             "import fcntl, os, pathlib, sys\n"
             f"prefix = {argv_prefix!r}\n"
-            "if sys.argv[1:1 + len(prefix)] == prefix:\n"
+            f"after_launch = {after_launch!r}\n"
+            "if sys.argv[1:1 + len(prefix)] == prefix and (not after_launch or pathlib.Path(os.environ['COPILOT_LOG']).exists()):\n"
             f"    gate = pathlib.Path(os.environ['HOME'], 'hold-' + {stage!r})\n"
             "    with gate.open() as holder:\n"
             "        with open('/dev/tty', 'w') as terminal:\n"
             f"            print('Shell gate: ' + {stage!r}, file=terminal)\n"
             "        fcntl.flock(holder, fcntl.LOCK_EX)\n"
             f"os.execv({real!r}, [{real!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o700)
+
+    def _gate_staged_delete(self):
+        """Pause the staged deletion at its first unlink, without touching real sessions."""
+        shim = Path(self.fake_bin, "python3")
+        shim.write_text(
+            f"#!{sys.executable}\n"
+            "import fcntl, os, pathlib, sys\n"
+            "if len(sys.argv) > 2 and sys.argv[1] == '-c' and 'def empty_bound_dir(fd):' in sys.argv[2]:\n"
+            "    code = sys.argv[2]\n"
+            "    original_unlink = os.unlink\n"
+            "    gated = False\n"
+            "    def gated_unlink(*args, **kwargs):\n"
+            "        global gated\n"
+            "        if not gated:\n"
+            "            gated = True\n"
+            "            gate = pathlib.Path(os.environ['HOME'], 'hold-delete')\n"
+            "            with gate.open() as holder:\n"
+            "                with open('/dev/tty', 'w') as terminal:\n"
+            "                    print('Python gate: delete', file=terminal)\n"
+            "                fcntl.flock(holder, fcntl.LOCK_EX)\n"
+            "        return original_unlink(*args, **kwargs)\n"
+            "    os.unlink = gated_unlink\n"
+            "    sys.argv = ['-c', *sys.argv[3:]]\n"
+            "    exec(compile(code, '<string>', 'exec'), {'__name__': '__main__'})\n"
+            "    sys.exit(0)\n"
+            f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o700)
+
+    def _gate_post_report_registry_lock(self):
+        shim = Path(self.fake_bin, "python3")
+        shim.write_text(
+            f"#!{sys.executable}\n"
+            "import fcntl, os, pathlib, sys\n"
+            "if (len(sys.argv) > 2 and sys.argv[1] == '-c' and 'fcntl.flock(9,' in sys.argv[2]\n"
+            "        and pathlib.Path(os.environ['COPILOT_LOG']).exists()):\n"
+            "    with pathlib.Path(os.environ['HOME'], 'hold-save').open() as holder:\n"
+            "        with open('/dev/tty', 'w') as terminal:\n"
+            "            print('Python gate: save', file=terminal)\n"
+            "        fcntl.flock(holder, fcntl.LOCK_EX)\n"
+            f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o700)
+
+    def _fail_staged_delete(self, successful_unlinks):
+        shim = Path(self.fake_bin, "python3")
+        shim.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "if len(sys.argv) > 2 and sys.argv[1] == '-c' and 'def empty_bound_dir(fd):' in sys.argv[2]:\n"
+            "    code = sys.argv[2]\n"
+            "    original = os.unlink\n"
+            "    count = 0\n"
+            "    def fail_unlink(*args, **kwargs):\n"
+            "        global count\n"
+            f"        if count >= {successful_unlinks}:\n"
+            "            raise OSError('injected staged deletion failure')\n"
+            "        count += 1\n"
+            "        return original(*args, **kwargs)\n"
+            "    os.unlink = fail_unlink\n"
+            "    sys.argv = ['-c', *sys.argv[3:]]\n"
+            "    exec(compile(code, '<string>', 'exec'), {'__name__': '__main__'})\n"
+            "    sys.exit(0)\n"
+            f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
             encoding="utf-8",
         )
         shim.chmod(0o700)
@@ -1865,13 +1973,14 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         )
         self.assertEqual(status, 0, output)
         self.assertEqual(actions, 2, output)
+        sid = self._assigned_id()
         self.assertLess(output.index("[K/r/d]:"), output.index(self.CONTEXT_SUMMARY))
         self.assertLess(output.index(self.CONTEXT_SUMMARY), output.index("Session kept:"))
         calls = self._commands("context-update")
         self.assertEqual(len(calls), 1)
         args = calls[0]["args"]
         self.assertIn("--session-id", args)
-        self.assertEqual(args[args.index("--session-id") + 1], "fresh-session")
+        self.assertEqual(args[args.index("--session-id") + 1], sid)
         self.assertIn("--enroll", args)
         self.assertEqual(args[args.index("--expect-cwd") + 1], self.cwd)
         started_after = float(args[args.index("--started-after") + 1])
@@ -1881,17 +1990,17 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         with open(self.sessions_file, encoding="utf-8") as f:
             rows = [line.rstrip("\n").split("|") for line in f if line.strip()]
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0][0], "fresh-session")
+        self.assertEqual(rows[0][0], sid)
         self.assertEqual(len(rows[0]), 4)  # preserve the legacy index format
 
     def test_delete_waits_for_gated_ingest_finalize_and_context_and_preserves_reports(self):
         sid = "delete-after-reporting"
-        directory = Path(self.state_dir, sid)
         other = Path(self._session("keep-other-session"))
         task_path = self._quit_task_report_path()
         stages = ("ingest", "finish", "context-update")
         with self._quit_report_gates(*stages) as (hooks, release):
             def check_gate(stage):
+                directory = Path(self.state_dir, self._assigned_id())
                 self.assertTrue((directory / "events.jsonl").is_file(), stage)
                 self.assertEqual(task_path.exists(), stage != "ingest", stage)
                 self.assertEqual(self._run_record()["state"] == "completed",
@@ -1910,6 +2019,8 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
 
         markers = ["[K/r/d]:", *(f"Reporting gate: {stage}" for stage in stages),
                    "Context: 30.0%", "Session deleted."]
+        sid = self._assigned_id()
+        directory = Path(self.state_dir, sid)
         offsets = [output.index(marker) for marker in markers]
         self.assertEqual(offsets, sorted(offsets), output)
         self.assertFalse(directory.exists())
@@ -1928,6 +2039,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         self.assertIn("task usage report update failed", output)
         self.assertIn("simulated ingest failure", output)
         self.assertIn("Session deleted.", output)
+        sid = self._assigned_id()
         self.assertFalse(Path(self.state_dir, sid).exists())
         record = self._run_record()
         self.assertEqual(record["state"], "completed")
@@ -1935,9 +2047,9 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
 
     def test_created_at_precheck_warns_once_before_stop_prompt(self):
         sid = "unverified-creation-time"
-        sidecar = Path(self.state_dir, sid, "copilot-s-context.json")
         with self._quit_report_gates() as (hooks, _):
             def keep_after_precheck():
+                sidecar = Path(self.state_dir, self._assigned_id(), "copilot-s-context.json")
                 self.assertFalse(sidecar.exists())
                 self.assertFalse(self._quit_task_report_path().exists())
                 self.assertNotEqual(self._run_record()["state"], "completed")
@@ -1951,6 +2063,8 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                 "FAKE_QUIT_TELEMETRY": "1", "FAKE_QUIT_CREATED_AT": "",
             }))
         warning = "no readable created_at in workspace.yaml"
+        sid = self._assigned_id()
+        sidecar = Path(self.state_dir, sid, "copilot-s-context.json")
         self.assertEqual(output.count(warning), 1, output)
         self.assertLess(output.index(warning), output.index("[K/r/d]:"), output)
         calls = Path(self.home, "quit-helper-calls").read_text().splitlines()
@@ -1971,6 +2085,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                 "FAKE_QUIT_TELEMETRY": "1",
             }))
         calls = Path(self.home, "quit-helper-calls").read_text().splitlines()
+        sid = self._assigned_id()
         self.assertEqual([cmd for cmd in calls if cmd in ("ingest", "finish", "context-update")],
                          ["ingest", "finish", "ingest", "finish", "context-update"], output)
         self.assertNotIn("session reports did not complete", output)
@@ -1982,9 +2097,9 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
 
     def _assert_group_sigterm_during_reports(self, stage):
         sid = "term-during-" + stage
-        directory = Path(self.state_dir, sid)
         with self._quit_report_gates(stage) as (hooks, release):
             def release_after_signal():
+                directory = Path(self.state_dir, self._assigned_id())
                 self.assertTrue((directory / "events.jsonl").is_file())
                 self.assertEqual(self._quit_task_report_path().exists(), stage == "finish")
                 self.assertNotEqual(self._run_record()["state"], "completed")
@@ -2005,6 +2120,8 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         self.assertEqual(status, 143, output)
         self.assertEqual(answered, 4, output)
         self.assertNotIn("Session deleted.", output)
+        sid = self._assigned_id()
+        directory = Path(self.state_dir, sid)
         self.assertTrue((directory / "events.jsonl").is_file())
         self._assert_quit_reports_persisted(sid, context=True)
 
@@ -2014,10 +2131,10 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
     def test_group_sigterm_during_blocked_finalize_preserves_reports_and_session(self):
         self._assert_group_sigterm_during_reports("finish")
 
-    def test_group_sigterm_during_session_detection_still_reports_without_prompt(self):
+    def test_group_sigterm_after_cli_exit_still_reports_without_prompt(self):
         sid = "term-during-session-detection"
-        self._gate_quit_shell_command("awk", "scan", ["-F", r"\t"])
-        with self._quit_report_gates("scan") as (hooks, release):
+        self._gate_quit_shell_command("date", "after-exit", ["+%s"], after_launch=True)
+        with self._quit_report_gates("after-exit") as (hooks, release):
             status, output, answered = self._run_tty(
                 self._env({
                     **hooks, "FAKE_COPILOT_MODE": "new", "FAKE_SESSION_IDS": sid,
@@ -2025,25 +2142,29 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                 }),
                 actions=[
                     ("Session name (Enter for automatic):", "\n"),
-                    ("Shell gate: scan", signal.SIGTERM),
+                    ("Shell gate: after-exit", signal.SIGTERM),
                 ],
-                after_group_signal=lambda: release("scan"),
+                after_group_signal=lambda: release("after-exit"),
             )
         self.assertEqual(status, 143, output)
         self.assertEqual(answered, 2, output)
         self.assertNotIn("[K/r/d]:", output)
+        sid = self._assigned_id()
         self.assertTrue(Path(self.state_dir, sid, "events.jsonl").is_file())
         self._assert_quit_reports_persisted(sid, context=True)
 
     def test_group_sigterm_after_delete_commit_cannot_leave_partial_delete(self):
         sid = "term-during-delete"
         directory = Path(self._session(sid))
-        self._gate_quit_shell_command("rm", "delete", ["-rf", str(directory)])
+        self._gate_staged_delete()
         with self._quit_report_gates("delete") as (hooks, release):
             def release_delete():
-                # The accepted choice has already removed the registry row.
-                self.assertEqual(self._session_rows(), [])
-                self.assertTrue(directory.is_dir())
+                # Deletion is committed and staged; registry cleanup follows it.
+                self.assertEqual([row[0] for row in self._session_rows()], [sid])
+                self.assertFalse(directory.exists())
+                staged = list(Path(self.state_dir).glob(".copilot-s-delete-*/target"))
+                self.assertEqual(len(staged), 1)
+                self.assertTrue(staged[0].is_dir())
                 self._assert_quit_reports_persisted(sid)
                 release("delete")
 
@@ -2052,7 +2173,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                 actions=[
                     ("Select session to resume", "1\n"),
                     ("[K/r/d]:", "d\n"),
-                    ("Shell gate: delete", signal.SIGTERM),
+                    ("Python gate: delete", signal.SIGTERM),
                 ],
                 after_group_signal=release_delete,
             )
@@ -2110,9 +2231,9 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
 
     def test_interrupt_while_finalize_is_blocked_finishes_both_reports_and_context(self):
         sid = "interrupt-gated-finalize"
-        directory = Path(self.state_dir, sid)
         with self._quit_report_gates("finish") as (hooks, release):
             def release_after_interrupt():
+                directory = Path(self.state_dir, self._assigned_id())
                 self.assertTrue(self._quit_task_report_path().is_file())
                 self.assertNotEqual(self._run_record()["state"], "completed")
                 self.assertTrue(directory.is_dir())
@@ -2133,6 +2254,8 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         self.assertEqual(status, 130, output)
         self.assertEqual(answered, 4, output)
         self.assertNotIn("Session deleted.", output)
+        sid = self._assigned_id()
+        directory = Path(self.state_dir, sid)
         self.assertLess(output.index("Interrupted — still finishing"), output.index("Context: 30.0%"))
         self.assertTrue((directory / "events.jsonl").is_file())
         self._assert_quit_reports_persisted(sid, context=True)
@@ -2152,15 +2275,16 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
             )
         self.assertEqual(status, 129, output)
         self.assertEqual(answered, 2, output)
+        sid = self._assigned_id()
         self.assertTrue(Path(self.state_dir, sid, "events.jsonl").is_file())
         self.assertFalse(Path(self.sessions_file).exists(), "hangup must not apply default Keep")
         self._assert_quit_reports_persisted(sid, context=True)
 
     def test_hangup_during_reporting_finishes_reports_without_applying_delete(self):
         sid = "hangup-during-reporting"
-        directory = Path(self.state_dir, sid)
         with self._quit_report_gates("finish") as (hooks, release):
             def after_hangup():
+                directory = Path(self.state_dir, self._assigned_id())
                 self.assertTrue(self._quit_task_report_path().is_file())
                 self.assertNotEqual(self._run_record()["state"], "completed")
                 self.assertTrue(directory.is_dir())
@@ -2180,6 +2304,8 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
             )
         self.assertEqual(status, 129, output)
         self.assertEqual(answered, 3, output)
+        sid = self._assigned_id()
+        directory = Path(self.state_dir, sid)
         self.assertTrue((directory / "events.jsonl").is_file())
         self._assert_quit_reports_persisted(sid, context=True)
 
@@ -2192,13 +2318,14 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         ], env=self._env({
             "FAKE_COPILOT_MODE": "new", "FAKE_SESSION_IDS": sid, "FAKE_FIRST_MESSAGE": title,
         }))
-        session_line = next(line for line in output.splitlines() if "Session:" in line)
+        sid = self._assigned_id()
+        session_line = next(line for line in output.splitlines() if "Launch target:" in line)
         self.assertIn("unnamed", session_line)
         self.assertNotIn(title, output[:output.index("[K/r/d]:")])
         self.assertIn(title, output[output.index("Session kept:"):])
         self.assertEqual(self._session_rows()[0][:2], [sid, title])
 
-    def test_snapshot_ignores_many_existing_entries_including_file_replaced_by_directory(self):
+    def test_assigned_id_ignores_unrelated_existing_entries_and_new_sessions(self):
         ordinary_old = Path(self._session("00-existing-session"))
         for index in range(100):
             Path(self.state_dir, f"old-{index:03d}").mkdir()
@@ -2216,15 +2343,17 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
             "FAKE_SESSION_IDS": f"{replaced.name},{sid},.hidden-session",
         }))
 
+        assigned = self._assigned_id()
         self.assertNotIn("could not unambiguously identify", output)
         [context] = self._commands("context-update")
-        self.assertEqual(context["args"][context["args"].index("--session-id") + 1], sid)
+        self.assertEqual(context["args"][context["args"].index("--session-id") + 1], assigned)
         self.assertIn("--enroll", context["args"])
-        self.assertEqual({row[0] for row in self._session_rows()}, {ordinary_old.name, sid})
-        self.assertTrue((replaced / "workspace.yaml").is_file())
-        self.assertEqual(self._run_record()["session"]["id"], sid)
+        self.assertEqual({row[0] for row in self._session_rows()}, {ordinary_old.name, assigned})
+        self.assertTrue(replaced.is_file())
+        self.assertTrue(Path(self.state_dir, sid, "workspace.yaml").is_file())
+        self.assertEqual(self._run_record()["session"]["id"], assigned)
 
-    def test_ambiguous_scan_skips_foreign_cwd_and_offers_stop_even_on_copilot_error(self):
+    def test_assigned_id_not_concurrent_same_cwd_on_copilot_error(self):
         sid = "b-matching-session"
         output = self._checked_tty([
             ("Session name (Enter for automatic):", "\n"),
@@ -2232,19 +2361,16 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         ], env=self._env({
             "FAKE_COPILOT_MODE": "multiple",
             "FAKE_SESSION_IDS": f"a-foreign-session,{sid},z-extra \tentry\n[.]",
-            "FAKE_FIRST_SESSION_CWD": os.path.join(self.home, "different-directory"),
             "FAKE_COPILOT_EXIT": "7",
         }))
-        warning = "could not unambiguously identify"
-        self.assertEqual(output.count(warning), 1, output)
-        self.assertLess(output.index(warning), output.index("[K/r/d]:"), output)
-        self.assertEqual(self._commands("context-update"), [])
-        self.assertEqual([row[0] for row in self._session_rows()], [sid])
+        assigned = self._assigned_id()
+        self.assertIn("[" + assigned + "]", output)
+        self.assertEqual([row[0] for row in self._session_rows()], [assigned])
         [ingest] = self._commands("ingest")
-        self.assertEqual(ingest["args"][ingest["args"].index("--session-id") + 1], sid)
+        self.assertEqual(ingest["args"][ingest["args"].index("--session-id") + 1], assigned)
         record = self._run_record()
         self.assertEqual((record["state"], record["exit_code"]), ("copilot-error", 7))
-        self.assertEqual((record["session"]["status"], record["session"]["id"]), ("unknown", None))
+        self.assertEqual(record["session"]["id"], assigned)
 
     def test_new_launch_without_new_directories_still_finalizes_without_warning(self):
         output = self._checked_tty([], args=("--continue",))
@@ -2264,7 +2390,6 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
             }),
             actions=[
                 ("Session name (Enter for automatic):", "\n"),
-                ("[K/r/d]:", "k\n"),
             ],
             copilot_s_args=[
                 "--model", "caller-model",
@@ -2277,7 +2402,8 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
             ],
         )
         self.assertEqual(status, 0, output)
-        self.assertEqual(actions, 2, output)
+        self.assertEqual(actions, 1, output)
+        self.assertNotIn("[K/r/d]:", output)
         with open(self.copilot_log, encoding="utf-8") as f:
             copilot_args = without_generated_usage_file(self, json.load(f), self.home)
         self.assertEqual(
@@ -2304,6 +2430,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         )
         self.assertEqual(status, 0, output)
         self.assertEqual(actions, 2, output)
+        sid = self._assigned_id()
         self.assertLess(
             output.index("Session name (Enter for automatic):"),
             output.index("Starting copilot..."),
@@ -2315,10 +2442,10 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
             ["--model", "auto", "--auto-tier", "balance", "--name=Planning notes"],
         )
         self.assertIn('FAKE_COPILOT_TITLE: "Planning notes"', output)
-        self.assertEqual(self._native_name("named-session"), "Planning notes")
+        self.assertEqual(self._native_name(sid), "Planning notes")
         with open(self.sessions_file, encoding="utf-8") as f:
             rows = [line.rstrip("\n").split("|") for line in f if line.strip()]
-        named_rows = [row for row in rows if row[0] == "named-session"]
+        named_rows = [row for row in rows if row[0] == sid]
         self.assertEqual(len(named_rows), 1)
         self.assertEqual(named_rows[0][1], "Planning notes")
 
@@ -2341,7 +2468,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
             ["--model", "auto", "--auto-tier", "balance", "--name=" + title],
         )
         self.assertIn("FAKE_COPILOT_TITLE: " + json.dumps(title), output)
-        self.assertEqual(self._native_name("dash-named-session"), title)
+        self.assertEqual(self._native_name(self._assigned_id()), title)
         self.assertEqual(self._session_rows()[0][1], title)
 
     def test_native_value_operands_are_not_names_selectors_or_model_options(self):
@@ -2356,8 +2483,9 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                 session_id = "native-operand-%s" % index
                 actions = [
                     ("Session name (Enter for automatic):", title + "\n"),
-                    ("[K/r/d]:", "k\n"),
                 ]
+                if index == 2:
+                    actions.append(("[K/r/d]:", "k\n"))
                 if index:
                     actions.insert(0, ("Select session to resume", "n\n"))
                 status, output, answered = self._run_tty(
@@ -2377,7 +2505,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                     ],
                 )
                 self.assertIn("FAKE_COPILOT_TITLE: " + json.dumps(title), output)
-                self.assertEqual(self._native_name(session_id), title)
+                self.assertEqual(self._native_name(self._assigned_id() or session_id), title)
 
     def test_wrapper_flags_as_native_operands_do_not_trigger_wrapper_actions(self):
         self._session("local-session", name="Visible local session")
@@ -2406,12 +2534,11 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                     actions=[
                         ("Select session to resume", "n\n"),
                         ("Session name (Enter for automatic):", title + "\n"),
-                        ("[K/r/d]:", "k\n"),
-                    ],
+                    ] + ([] if caller_args[0] in ("-p", "--prompt") else [("[K/r/d]:", "k\n")]),
                     copilot_s_args=caller_args,
                 )
                 self.assertEqual(status, 0, output)
-                self.assertEqual(actions, 3, output)
+                self.assertEqual(actions, 2 if caller_args[0] in ("-p", "--prompt") else 3, output)
                 self.assertIn("Visible local session", output)
                 self.assertNotIn("Foreign session must remain hidden", output)
                 self.assertNotIn("Usage:", output)
@@ -2423,7 +2550,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                     ],
                 )
                 self.assertIn("FAKE_COPILOT_TITLE: " + json.dumps(title), output)
-                self.assertEqual(self._native_name(session_id), title)
+                self.assertEqual(self._native_name(self._assigned_id() or session_id), title)
 
     def test_double_dash_remainder_is_exact_and_forced_options_precede_it(self):
         self._session("local-session", name="Visible local session")
@@ -2453,7 +2580,6 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                     actions=[
                         ("Select session to resume", "n\n"),
                         ("Session name (Enter for automatic):", title + "\n"),
-                        ("[K/r/d]:", "k\n"),
                     ],
                     copilot_s_args=[
                         "--model", "caller-model", "--auto-tier=caller-tier",
@@ -2461,7 +2587,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                     ],
                 )
                 self.assertEqual(status, 0, output)
-                self.assertEqual(actions, 3, output)
+                self.assertEqual(actions, 2, output)
                 expected_prefix = [
                     "--prompt", "Prompt before boundary",
                     "--model", "auto", "--auto-tier", "balance",
@@ -2475,8 +2601,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                 native_title = title or "Fake session"
                 self.assertIn("FAKE_COPILOT_TITLE: " + json.dumps(native_title), output)
                 self.assertEqual(self._native_name(session_id), native_title)
-                row = next(row for row in self._session_rows() if row[0] == session_id)
-                self.assertEqual(row[1], native_title)
+                self.assertNotIn(session_id, [row[0] for row in self._session_rows()])
 
     def test_missing_native_operand_does_not_consume_double_dash(self):
         # Assert forwarding only. The native CLI, not this fake or wrapper,
@@ -2518,10 +2643,11 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
             self._copilot_args(), ["--model", "auto", "--auto-tier", "balance"]
         )
         self.assertIn('FAKE_COPILOT_TITLE: "Fake session"', output)
-        self.assertEqual(self._native_name("automatic-session"), "Fake session")
+        sid = self._assigned_id()
+        self.assertEqual(self._native_name(sid), "Fake session")
         with open(self.sessions_file, encoding="utf-8") as f:
             rows = [line.rstrip("\n").split("|") for line in f if line.strip()]
-        automatic_rows = [row for row in rows if row[0] == "automatic-session"]
+        automatic_rows = [row for row in rows if row[0] == sid]
         self.assertEqual(len(automatic_rows), 1)
         self.assertEqual(automatic_rows[0][1], "Fake session")
 
@@ -2541,10 +2667,11 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         self.assertEqual(
             self._copilot_args(), ["--model", "auto", "--auto-tier", "balance"]
         )
-        self.assertEqual(self._native_name("whitespace-session"), "Fake session")
+        sid = self._assigned_id()
+        self.assertEqual(self._native_name(sid), "Fake session")
         with open(self.sessions_file, encoding="utf-8") as f:
             rows = [line.rstrip("\n").split("|") for line in f if line.strip()]
-        whitespace_rows = [row for row in rows if row[0] == "whitespace-session"]
+        whitespace_rows = [row for row in rows if row[0] == sid]
         self.assertEqual(len(whitespace_rows), 1)
         self.assertEqual(whitespace_rows[0][1], "Fake session")
 
@@ -2553,9 +2680,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         status, output, actions = self._run_tty(
             self._env({
                 "FAKE_COPILOT_MODE": "multiple",
-                # The permissive post-session detector finds the unrelated
-                # directory first. Native naming must still affect only the
-                # fake CLI's own session (the first ID in this list).
+                # The unrelated directory sorts first; it is never selected.
                 "FAKE_SESSION_IDS": "z-owned-session,a-concurrent-session",
             }),
             actions=[
@@ -2571,15 +2696,17 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
             ["--model", "auto", "--auto-tier", "balance", "--name=" + chosen_name],
         )
         self.assertIn("FAKE_COPILOT_TITLE: " + json.dumps(chosen_name), output)
-        self.assertEqual(self._native_name("z-owned-session"), chosen_name)
+        sid = self._assigned_id()
+        self.assertEqual(self._native_name(sid), chosen_name)
         self.assertEqual(self._native_name("a-concurrent-session"), "Concurrent session")
         concurrent_rows = [
             row for row in self._session_rows() if row[0] == "a-concurrent-session"
         ]
-        self.assertEqual(len(concurrent_rows), 1)
-        self.assertEqual(concurrent_rows[0][1], "Concurrent session")
-        self.assertIn("could not unambiguously identify", output)
-        self.assertEqual(self._commands("context-update"), [])
+        self.assertEqual(concurrent_rows, [])
+        self.assertEqual([row[0] for row in self._session_rows()], [sid])
+        self.assertIn("[" + sid + "]", output)
+        [context] = self._commands("context-update")
+        self.assertEqual(context["args"][context["args"].index("--session-id") + 1], sid)
 
     def test_caller_name_spellings_skip_prompt_and_pass_through_unchanged(self):
         title = "  Caller|native title  "
@@ -2592,7 +2719,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         for index, name_args in enumerate(spellings):
             with self.subTest(args=name_args):
                 session_id = "caller-named-%s" % index
-                actions = [("[K/r/d]:", "k\n")]
+                actions = []
                 if index:
                     actions.insert(0, ("Select session to resume", "n\n"))
                 caller_args = ["--custom-option", "kept", *name_args, "positional"]
@@ -2613,6 +2740,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                 )
                 self.assertIn("FAKE_COPILOT_TITLE: " + json.dumps(title), output)
                 self.assertEqual(self._native_name(session_id), title)
+                self.assertNotIn("[K/r/d]:", output)
 
     def test_caller_session_selectors_skip_prompt_without_clobbering_title(self):
         directory = self._session("selected-session", name="Existing native title")
@@ -2651,9 +2779,29 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
                     selector + ["--model", "auto", "--auto-tier", "balance"],
                 )
                 self.assertIn('FAKE_COPILOT_TITLE: "Existing native title"', output)
+                self.assertNotIn("[K/r/d]:", output)
+                self.assertEqual(self._commands("ingest"), [])
                 with open(workspace, "rb") as f:
                     self.assertEqual(f.read(), original_workspace)
                 self.assertEqual(self._session_rows()[0][1], "Existing native title")
+
+    def test_in_session_resume_labels_the_original_not_final_active_session(self):
+        a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        b = "00000000-0000-4000-8000-000000000000"
+        self._session(a, name="Initial session")
+        output = self._checked_tty([
+            ("Select session to resume", "1\n"),
+            ("[K/r/d]:", "k\n"),
+        ], env=self._env({
+            "FAKE_COPILOT_MODE": "new", "FAKE_SESSION_IDS": b,
+            "FAKE_SWITCH_SESSION": b,
+        }))
+        self.assertIn("FAKE_ACTIVE_AFTER_RESUME: " + b, output)
+        stop_text = output[output.index("Launch target:"):]
+        self.assertIn("[" + a + "]", stop_text)
+        self.assertNotIn("[" + b + "]", stop_text)
+        self.assertIn("not necessarily the final active session", stop_text)
+        self.assertEqual(self._run_record()["session"]["id"], a)
 
     def test_in_session_rename_is_not_replaced_by_prompted_name_after_exit(self):
         status, output, actions = self._run_tty(
@@ -2670,7 +2818,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         self.assertEqual(status, 0, output)
         self.assertEqual(actions, 2, output)
         self.assertIn('FAKE_COPILOT_TITLE: "Initial title"', output)
-        self.assertEqual(self._native_name("renamed-session"), "Renamed during session")
+        self.assertEqual(self._native_name(self._assigned_id()), "Renamed during session")
         self.assertEqual(self._session_rows()[0][1], "Renamed during session")
         self.assertIn("Session kept:", output)
         self.assertNotIn("Session kept:\x1b[0m Initial title", output)
@@ -2688,7 +2836,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         self.assertLess(output.index("[K/r/d]:"), output.index("New name:"))
         self.assertLess(output.index("New name:"), output.index("Reporting gate: ingest"))
         self.assertLess(output.index("Reporting gate: ingest"), output.index("Session saved:"))
-        self.assertEqual(self._native_name("aliased-session"), "Native title")
+        self.assertEqual(self._native_name(self._assigned_id()), "Native title")
         self.assertEqual(self._session_rows()[0][1], "Wrapper alias")
 
     def _assert_post_session_save_is_honest_under_held_flock(self, rename):
@@ -2750,10 +2898,11 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
             ["--model", "auto", "--auto-tier", "balance", "--name=Planning notes"],
         )
         self.assertIn('FAKE_COPILOT_TITLE: "Planning notes"', output)
-        self.assertEqual(self._native_name("pipe-session"), "Planning notes")
+        sid = self._assigned_id()
+        self.assertEqual(self._native_name(sid), "Planning notes")
         with open(self.sessions_file, encoding="utf-8") as f:
             rows = [line.rstrip("\n").split("|") for line in f if line.strip()]
-        pipe_rows = [row for row in rows if row[0] == "pipe-session"]
+        pipe_rows = [row for row in rows if row[0] == sid]
         self.assertEqual(len(pipe_rows), 1)
         self.assertEqual(len(pipe_rows[0]), 4)
         self.assertEqual(pipe_rows[0][1], "Planning notes")
@@ -2795,28 +2944,29 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         self.assertIn("--task=ABC-456", ingest_calls[0]["args"])
         with open(self.sessions_file, encoding="utf-8") as f:
             rows = [line.rstrip("\n").split("|") for line in f if line.strip()]
-        tasked_rows = [row for row in rows if row[0] == "tasked-session"]
+        tasked_rows = [row for row in rows if row[0] == self._assigned_id()]
         self.assertEqual(len(tasked_rows), 1)
         self.assertEqual(tasked_rows[0][1], "Tasked session")
 
     def test_new_session_with_cwd_mismatch_warns_and_is_not_enrolled(self):
-        status, output, actions = self._run_tty(
-            self._env({
+        with self._quit_report_gates() as (hooks, _):
+            output = self._checked_tty([
+                ("Session name (Enter for automatic):", "\n"),
+                ("[K/r/d]:", "k\n"),
+            ], env=self._env({
+                **hooks,
                 "FAKE_COPILOT_MODE": "new",
                 "FAKE_SESSION_IDS": "wrong-cwd-session",
                 "FAKE_SESSION_CWD": os.path.join(self.home, "different-directory"),
-            }),
-            actions=[("Session name (Enter for automatic):", "\n")],
-        )
-        self.assertEqual(status, 0, output)
-        self.assertEqual(actions, 1, output)
-        self.assertIn("could not unambiguously identify", output)
-        self.assertEqual(self._commands("context-update"), [])
+            }))
+        self.assertIn("Launch target", output)
+        self.assertIn("recorded cwd does not match", output)
+        self.assertNotIn("context-update", Path(self.home, "quit-helper-calls").read_text().splitlines())
         self.assertFalse(os.path.exists(os.path.join(
-            self.state_dir, "wrong-cwd-session", "copilot-s-context.json"
+            self.state_dir, self._assigned_id(), "copilot-s-context.json"
         )))
 
-    def test_multiple_new_sessions_warn_and_never_enroll(self):
+    def test_multiple_new_sessions_enroll_only_assigned_launch_id(self):
         status, output, actions = self._run_tty(
             self._env({
                 "FAKE_COPILOT_MODE": "multiple",
@@ -2829,12 +2979,12 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         )
         self.assertEqual(status, 0, output)
         self.assertEqual(actions, 2, output)
-        self.assertIn("could not unambiguously identify", output)
-        self.assertEqual(self._commands("context-update"), [])
-        for session_id in ("new-one", "new-two"):
-            self.assertFalse(os.path.exists(os.path.join(
-                self.state_dir, session_id, "copilot-s-context.json"
-            )))
+        sid = self._assigned_id()
+        self.assertIn("[" + sid + "]", output)
+        [context] = self._commands("context-update")
+        self.assertEqual(context["args"][context["args"].index("--session-id") + 1], sid)
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "new-two",
+                                                     "copilot-s-context.json")))
 
     def test_legacy_resume_does_not_call_context_helper_or_create_sidecar(self):
         directory = self._session("legacy-session", name="Existing native title")
@@ -2874,7 +3024,7 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         self.assertEqual(record["session"]["id"], "legacy-session")
         self.assertEqual(record["session"]["basis"], "launcher-selected-resume")
 
-    def test_menu_resume_prefers_new_local_stop_match_but_keeps_exact_report_link(self):
+    def test_menu_resume_targets_selected_session_not_concurrent_local_session(self):
         resumed_id = "menu-resume"
         new_id = "new-during-resume"
         self._session(resumed_id)
@@ -2884,9 +3034,9 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         ], env=self._env({"FAKE_COPILOT_MODE": "new", "FAKE_SESSION_IDS": new_id}))
         self.assertIn("--resume=" + resumed_id, self._copilot_args())
         [ingest] = self._commands("ingest")
-        self.assertEqual(ingest["args"][ingest["args"].index("--session-id") + 1], new_id)
+        self.assertEqual(ingest["args"][ingest["args"].index("--session-id") + 1], resumed_id)
         self.assertEqual(self._commands("context-update"), [])
-        self.assertEqual({row[0] for row in self._session_rows()}, {resumed_id, new_id})
+        self.assertEqual({row[0] for row in self._session_rows()}, {resumed_id})
         self.assertEqual(self._run_record()["session"]["id"], resumed_id)
 
     def test_resumed_launch_forces_auto_and_preserves_non_model_arguments(self):
@@ -3015,8 +3165,466 @@ if command == "finish" and os.environ["QUIT_TEST_INTERRUPT_FINISH"] == "1" and n
         self.assertIn("--enroll", calls[0]["args"])
         self.assertIn("--started-after", calls[0]["args"])
         self.assertFalse(os.path.exists(os.path.join(
-            self.state_dir, "unverified-session", "copilot-s-context.json"
+            self.state_dir, self._assigned_id(), "copilot-s-context.json"
         )))
+
+    def _assert_resume_with_concurrent_session(self, action):
+        a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        b = "00000000-0000-4000-8000-000000000000"
+        a_dir = Path(self._session(a, name="Original A"))
+        original_a = (a_dir / "workspace.yaml").read_bytes()
+        actions = [("Select session to resume", "1\n"), ("[K/r/d]:", action + "\n")]
+        if action == "r":
+            actions.append(("New name:", "Alias A\n"))
+        output = self._checked_tty(actions, env=self._env({
+            "FAKE_COPILOT_MODE": "new", "FAKE_SESSION_IDS": b,
+        }))
+        b_dir = Path(self.state_dir, b)
+        self.assertTrue(b_dir.is_dir())
+        self.assertEqual(self._native_name(b), "Fake session")
+        self.assertEqual(self._copilot_args(),
+                         ["--resume=" + a, "--model", "auto", "--auto-tier", "balance"])
+        self.assertIn("Launch target:", output)
+        self.assertIn("[" + a + "]", output)
+        self.assertIn("not necessarily the final active session", output)
+        self.assertNotIn("[" + b + "]", output[output.index("Launch target:"):])
+        [ingest] = self._commands("ingest")
+        self.assertEqual(ingest["args"][ingest["args"].index("--session-id") + 1], a)
+        self.assertEqual(self._run_record()["session"]["id"], a)
+        rows = self._session_rows()
+        self.assertNotIn(b, [row[0] for row in rows])
+        if action == "d":
+            self.assertFalse(a_dir.exists())
+            self.assertEqual(rows, [])
+        else:
+            self.assertEqual((a_dir / "workspace.yaml").read_bytes(), original_a)
+            self.assertEqual(rows[0][:2], [a, "Alias A"])
+
+    def test_resume_delete_never_deletes_concurrent_same_cwd_session(self):
+        self._assert_resume_with_concurrent_session("d")
+
+    def test_resume_rename_never_renames_concurrent_same_cwd_session(self):
+        self._assert_resume_with_concurrent_session("r")
+
+    def test_new_assigned_uuid_is_actual_path_and_not_concurrent_session(self):
+        concurrent = "00000000-0000-4000-8000-000000000000"
+        output = self._checked_tty([
+            ("Session name (Enter for automatic):", "New title\n"),
+            ("[K/r/d]:", "d\n"),
+        ], env=self._env({
+            "FAKE_COPILOT_MODE": "multiple",
+            "FAKE_SESSION_IDS": "placeholder," + concurrent,
+        }))
+        with open(self.copilot_log, encoding="utf-8") as f:
+            raw = without_generated_usage_file(self, json.load(f), self.home)
+        self.assertEqual(raw[:5], ["--model", "auto", "--auto-tier", "balance", "--name=New title"])
+        self.assertEqual(raw[5], "--session-id")
+        self.assertEqual(len(raw), 7)
+        sid = raw[6]
+        self.assertRegex(sid, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        self.assertIn("[" + sid + "]", output)
+        self.assertFalse(Path(self.state_dir, sid).exists())
+        self.assertEqual(self._native_name(concurrent), "Concurrent session")
+        self.assertEqual(self._run_record()["session"]["id"], sid)
+
+    def test_failed_uuid_generation_never_selects_an_unrelated_session(self):
+        od = Path(self.fake_bin, "od")
+        od.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        od.chmod(0o700)
+        output = self._checked_tty([
+            ("Session name (Enter for automatic):", "\n"),
+        ], env=self._env({"FAKE_COPILOT_MODE": "new", "FAKE_SESSION_IDS": "other"}))
+        with open(self.copilot_log, encoding="utf-8") as f:
+            argv = json.load(f)
+        self.assertEqual(argv, ["--model", "auto", "--auto-tier", "balance"])
+        self.assertNotIn("[K/r/d]:", output)
+        self.assertTrue(Path(self.state_dir, "other", "workspace.yaml").is_file())
+        self.assertEqual(self._commands("ingest"), [])
+        self.assertFalse(Path(self.sessions_file).exists())
+
+    def test_trust_folder_is_forwarded_without_id_or_guessed_target(self):
+        other = "unrelated-session"
+        output = self._checked_tty([
+            ("Session name (Enter for automatic):", "\n"),
+        ], env=self._env({"FAKE_COPILOT_MODE": "new", "FAKE_SESSION_IDS": other}),
+            args=("--trust-folder",))
+        with open(self.copilot_log, encoding="utf-8") as f:
+            argv = without_generated_usage_file(self, json.load(f), self.home)
+        self.assertEqual(argv, ["--trust-folder", "--model", "auto", "--auto-tier", "balance"])
+        self.assertNotIn("[K/r/d]:", output)
+        self.assertTrue(Path(self.state_dir, other, "workspace.yaml").is_file())
+        self.assertFalse(Path(self.sessions_file).exists())
+        self.assertEqual(self._commands("ingest"), [])
+        self.assertEqual(self._commands("context-update"), [])
+        self.assertEqual(self._run_record()["session"]["status"], "unknown")
+
+    def test_trust_folder_with_caller_selectors_overrides_menu_without_guessing(self):
+        a, b, a_dir, b_dir = self._two_safety_sessions()
+        original_a = (a_dir / "workspace.yaml").read_bytes()
+        original_b = (b_dir / "workspace.yaml").read_bytes()
+        index = Path(self.sessions_file).read_bytes()
+        selectors = [
+            ["--resume=" + b],
+            ["--continue"],
+            ["--connect", "https://example.invalid/session"],
+        ]
+        for selector in selectors:
+            with self.subTest(selector=selector):
+                caller = ["--trust-folder", *selector]
+                output = self._checked_tty([
+                    ("Select session to resume", "1\n"),
+                ], env=self._env({"FAKE_NO_TOUCH": "1"}), args=caller)
+                with open(self.copilot_log, encoding="utf-8") as f:
+                    argv = without_generated_usage_file(self, json.load(f), self.home)
+                self.assertEqual(argv, caller + ["--model", "auto", "--auto-tier", "balance"])
+                self.assertNotIn("--resume=" + a, argv)
+                self.assertNotIn("[K/r/d]:", output)
+                self.assertEqual((a_dir / "workspace.yaml").read_bytes(), original_a)
+                self.assertEqual((b_dir / "workspace.yaml").read_bytes(), original_b)
+                self.assertEqual(Path(self.sessions_file).read_bytes(), index)
+        records = [json.loads(p.read_text()) for p in
+                   Path(self.home, ".copilot", "session-reports", "runs").glob("*/run.json")]
+        self.assertEqual(len(records), len(selectors))
+        self.assertTrue(all(record["session"]["status"] == "unknown" for record in records))
+        self.assertEqual(self._commands("ingest"), [])
+        self.assertEqual(self._commands("context-update"), [])
+
+    def test_trust_folder_with_caller_session_id_rejects_incompatible_launch(self):
+        a, b, a_dir, b_dir = self._two_safety_sessions()
+        original_a = (a_dir / "workspace.yaml").read_bytes()
+        original_b = (b_dir / "workspace.yaml").read_bytes()
+        index = Path(self.sessions_file).read_bytes()
+        output = self._checked_tty([
+            ("Select session to resume", "1\n"),
+        ], env=self._env({"FAKE_NO_TOUCH": "1"}), args=("--trust-folder", "--session-id", b))
+        self.assertFalse(Path(self.copilot_log).exists(), output)
+        self.assertNotIn("[K/r/d]:", output)
+        self.assertEqual((a_dir / "workspace.yaml").read_bytes(), original_a)
+        self.assertEqual((b_dir / "workspace.yaml").read_bytes(), original_b)
+        self.assertEqual(Path(self.sessions_file).read_bytes(), index)
+        self.assertEqual(self._commands("ingest"), [])
+
+    def test_generated_uuid_collision_never_targets_existing_session(self):
+        sid = "00000000-0000-4000-8000-000000000000"
+        existing = Path(self._session(sid, name="Existing"))
+        original = (existing / "workspace.yaml").read_bytes()
+        od = Path(self.fake_bin, "od")
+        od.write_text("#!/bin/sh\nprintf '%s\\n' 00000000000000000000000000000000\n")
+        od.chmod(0o700)
+        output = self._checked_tty([
+            ("Select session to resume", "n\n"),
+            ("Session name (Enter for automatic):", "\n"),
+        ], env=self._env({"FAKE_COPILOT_MODE": "new", "FAKE_SESSION_IDS": "other"}))
+        with open(self.copilot_log, encoding="utf-8") as f:
+            argv = json.load(f)
+        self.assertNotIn("--session-id", argv)
+        self.assertNotIn("[K/r/d]:", output)
+        self.assertEqual((existing / "workspace.yaml").read_bytes(), original)
+        self.assertTrue(Path(self.state_dir, "other", "workspace.yaml").is_file())
+        self.assertEqual(self._commands("ingest"), [])
+
+    def test_caller_selector_overrides_menu_resume_without_guessing_target(self):
+        a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        directory = Path(self._session(a, name="Original A"))
+        original = (directory / "workspace.yaml").read_bytes()
+        output = self._checked_tty([
+            ("Select session to resume", "1\n"),
+        ], env=self._env({"FAKE_COPILOT_MODE": "new", "FAKE_SESSION_IDS": b}),
+            args=("--session-id", b))
+        with open(self.copilot_log, encoding="utf-8") as f:
+            args = without_generated_usage_file(self, json.load(f), self.home)
+        self.assertEqual(args, ["--session-id", b, "--model", "auto", "--auto-tier", "balance"])
+        self.assertNotIn("[K/r/d]:", output)
+        self.assertEqual((directory / "workspace.yaml").read_bytes(), original)
+        self.assertTrue(Path(self.state_dir, b, "workspace.yaml").is_file())
+        self.assertEqual(self._commands("ingest"), [])
+        self.assertEqual(self._run_record()["session"]["status"], "unknown")
+
+    def _two_safety_sessions(self):
+        a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        a_dir = Path(self._session(a, name="Original A"))
+        b_dir = Path(self._session(b, name="Original B"))
+        Path(self.sessions_file).write_text(
+            "".join(f"{sid}|Original {label}|2026-10-13T10:00:00Z|{self.cwd}\n"
+                    for sid, label in ((a, "A"), (b, "B"))),
+            encoding="utf-8",
+        )
+        return a, b, a_dir, b_dir
+
+    def test_resume_replaced_during_cli_is_not_attributed_or_offered(self):
+        a, b, a_dir, b_dir = self._two_safety_sessions()
+        original_b = (b_dir / "workspace.yaml").read_bytes()
+        original_index = Path(self.sessions_file).read_bytes()
+        output = self._checked_tty([
+            ("Select session to resume", "1\n"),
+        ], env=self._env({"FAKE_SWAP_WITH": b}))
+        self.assertIn("--resume=" + a, self._copilot_args())
+        self.assertNotIn("[K/r/d]:", output)
+        self.assertTrue(Path(self.home, "launch-original", "workspace.yaml").is_file())
+        self.assertEqual((a_dir / "workspace.yaml").read_bytes(), original_b)
+        self.assertEqual((b_dir / "workspace.yaml").read_bytes(), original_b)
+        self.assertEqual(Path(self.sessions_file).read_bytes(), original_index)
+        self.assertEqual(self._commands("ingest"), [])
+        self.assertEqual(self._commands("context-update"), [])
+        self.assertNotEqual(self._run_record()["state"], "completed")
+
+    def test_resume_allows_workspace_rewrite_in_same_pinned_directory(self):
+        a, _, a_dir, b_dir = self._two_safety_sessions()
+        original = (a_dir / "workspace.yaml").read_bytes()
+        other = (b_dir / "workspace.yaml").read_bytes()
+        output = self._checked_tty([
+            ("Select session to resume", "1\n"),
+            ("[K/r/d]:", "k\n"),
+        ], env=self._env({"FAKE_REPLACE_WORKSPACE": "1"}))
+        self.assertIn("[" + a + "]", output)
+        self.assertIn("Session kept:", output)
+        self.assertEqual((a_dir / "workspace.yaml").read_bytes(), original)
+        self.assertEqual((b_dir / "workspace.yaml").read_bytes(), other)
+        self.assertEqual(self._run_record()["session"]["id"], a)
+        [ingest] = self._commands("ingest")
+        self.assertEqual(ingest["args"][ingest["args"].index("--session-id") + 1], a)
+
+    def _assert_symlinked_launch_target_is_rejected(self, workspace_only):
+        a, _, a_dir, b_dir = self._two_safety_sessions()
+        original_b = (b_dir / "workspace.yaml").read_bytes()
+        original_index = Path(self.sessions_file).read_bytes()
+        backup = Path(self.home, "pre-symlink-original")
+
+        def substitute_symlink():
+            path = a_dir / "workspace.yaml" if workspace_only else a_dir
+            destination = b_dir / "workspace.yaml" if workspace_only else b_dir
+            path.rename(backup)
+            path.symlink_to(destination, target_is_directory=not workspace_only)
+            return "1\n"
+
+        output = self._checked_tty([
+            ("Select session to resume", substitute_symlink),
+        ], env=self._env({"FAKE_NO_TOUCH": "1"}))
+        self.assertIn("--resume=" + a, self._copilot_args())
+        self.assertNotIn("[K/r/d]:", output)
+        self.assertTrue((a_dir / "workspace.yaml" if workspace_only else a_dir).is_symlink())
+        self.assertTrue(backup.exists())
+        self.assertEqual((b_dir / "workspace.yaml").read_bytes(), original_b)
+        self.assertEqual(Path(self.sessions_file).read_bytes(), original_index)
+        self.assertEqual(self._commands("ingest"), [])
+        self.assertEqual(self._commands("context-update"), [])
+        self.assertNotEqual(self._run_record()["state"], "completed")
+
+    def test_symlinked_session_directory_is_never_an_action_target(self):
+        self._assert_symlinked_launch_target_is_rejected(False)
+
+    def test_symlinked_workspace_is_never_an_action_target(self):
+        self._assert_symlinked_launch_target_is_rejected(True)
+
+    def _assert_unreadable_launch_target_is_rejected(self, workspace_only):
+        if os.geteuid() == 0:
+            self.skipTest("root can read files regardless of mode")
+        a, _, a_dir, b_dir = self._two_safety_sessions()
+        path = a_dir / "workspace.yaml" if workspace_only else a_dir
+        original_b = (b_dir / "workspace.yaml").read_bytes()
+        original_index = Path(self.sessions_file).read_bytes()
+        self.addCleanup(os.chmod, path, 0o600 if workspace_only else 0o700)
+
+        def make_unreadable():
+            path.chmod(0)
+            self.assertFalse(os.access(path, os.R_OK if workspace_only else os.X_OK))
+            return "1\n"
+
+        output = self._checked_tty([
+            ("Select session to resume", make_unreadable),
+        ], env=self._env({"FAKE_NO_TOUCH": "1"}))
+        self.assertIn("--resume=" + a, self._copilot_args())
+        self.assertNotIn("[K/r/d]:", output)
+        self.assertEqual((b_dir / "workspace.yaml").read_bytes(), original_b)
+        self.assertEqual(Path(self.sessions_file).read_bytes(), original_index)
+        self.assertEqual(self._commands("ingest"), [])
+        self.assertEqual(self._commands("context-update"), [])
+        self.assertNotEqual(self._run_record()["state"], "completed")
+
+    def test_unreadable_workspace_is_not_used_for_actions_or_reporting(self):
+        self._assert_unreadable_launch_target_is_rejected(True)
+
+    def test_unreadable_session_directory_is_not_used_for_actions_or_reporting(self):
+        self._assert_unreadable_launch_target_is_rejected(False)
+
+    def _assert_replacement_while_waiting_for_save_lock(self, rename):
+        a, _, a_dir, b_dir = self._two_safety_sessions()
+        backup = Path(self.home, "before-save-replacement")
+        other = (b_dir / "workspace.yaml").read_bytes()
+        index = Path(self.sessions_file).read_bytes()
+        self._gate_post_report_registry_lock()
+        with self._quit_report_gates("save") as (hooks, release):
+            def replace_and_release():
+                a_dir.rename(backup)
+                shutil.copytree(b_dir, a_dir)
+                return release("save")
+
+            actions = [
+                ("Select session to resume", "1\n"),
+                ("[K/r/d]:", "r\n" if rename else "k\n"),
+            ]
+            if rename:
+                actions.append(("New name:", "Wrong alias\n"))
+            actions.append(("Python gate: save", replace_and_release))
+            output = self._checked_tty(actions, env=self._env(hooks))
+        self.assertIn("Launch target changed; no action applied", output)
+        self.assertNotIn("Session saved:", output)
+        self.assertNotIn("Session kept:", output)
+        self.assertEqual(Path(self.sessions_file).read_bytes(), index)
+        self.assertEqual((a_dir / "workspace.yaml").read_bytes(), other)
+        self.assertEqual((b_dir / "workspace.yaml").read_bytes(), other)
+        self.assertTrue((backup / "workspace.yaml").is_file())
+        self.assertEqual(self._run_record()["session"]["id"], a)
+
+    def test_rename_revalidates_target_after_acquiring_registry_lock(self):
+        self._assert_replacement_while_waiting_for_save_lock(True)
+
+    def test_keep_revalidates_target_after_acquiring_registry_lock(self):
+        self._assert_replacement_while_waiting_for_save_lock(False)
+
+    def _assert_staged_delete_failure_preserves_other_session(self, successful_unlinks):
+        a, b, a_dir, b_dir = self._two_safety_sessions()
+        (a_dir / "extra-1").write_text("one")
+        (a_dir / "extra-2").write_text("two")
+        before = {p.name for p in a_dir.iterdir()}
+        other = (b_dir / "workspace.yaml").read_bytes()
+        index = Path(self.sessions_file).read_bytes()
+        self._fail_staged_delete(successful_unlinks)
+        output = self._checked_tty([
+            ("Select session to resume", "1\n"),
+            ("[K/r/d]:", "d\n"),
+        ])
+        self.assertIn("injected staged deletion failure", output)
+        self.assertIn("deletion began; session contents may already have been deleted", output)
+        self.assertIn("Session not deleted:", output)
+        self.assertNotIn("Session deleted.", output)
+        self.assertTrue(a_dir.is_dir())
+        self.assertEqual(len(before - {p.name for p in a_dir.iterdir()}), successful_unlinks)
+        self.assertEqual((b_dir / "workspace.yaml").read_bytes(), other)
+        self.assertEqual(Path(self.sessions_file).read_bytes(), index)
+        self.assertEqual([row[0] for row in self._session_rows()], [a, b])
+        self.assertEqual(list(Path(self.state_dir).glob(".copilot-s-delete-*")), [])
+
+    def test_staged_delete_first_unlink_failure_preserves_other_session(self):
+        self._assert_staged_delete_failure_preserves_other_session(0)
+
+    def test_staged_delete_partial_failure_warns_and_preserves_other_session(self):
+        self._assert_staged_delete_failure_preserves_other_session(1)
+
+    def test_target_replaced_at_delete_prompt_is_not_deleted(self):
+        sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        directory = Path(self._session(sid, name="Original"))
+        backup = Path(self.home, "original-session")
+
+        def replace_before_delete():
+            directory.rename(backup)
+            directory.mkdir()
+            (directory / "workspace.yaml").write_text(
+                "cwd: " + self.cwd + "\nname: Replacement\n", encoding="utf-8")
+            return "d\n"
+
+        output = self._checked_tty([
+            ("Select session to resume", "1\n"),
+            ("[K/r/d]:", replace_before_delete),
+        ])
+        self.assertTrue((directory / "workspace.yaml").is_file(), output)
+        self.assertEqual(self._native_name(sid), "Replacement")
+        self.assertTrue((backup / "workspace.yaml").is_file())
+        self.assertNotIn("Session deleted.", output)
+        self.assertEqual(self._commands("ingest"), [])
+
+    def test_missing_target_at_delete_prompt_does_not_select_another_session(self):
+        sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        directory = Path(self._session(sid))
+        backup = Path(self.home, "moved-session")
+        other = Path(self.state_dir, "unrelated")
+
+        def remove_before_delete():
+            directory.rename(backup)
+            other.mkdir()
+            (other / "workspace.yaml").write_text("cwd: " + self.cwd + "\nname: Other\n")
+            return "d\n"
+
+        output = self._checked_tty([
+            ("Select session to resume", "1\n"),
+            ("[K/r/d]:", remove_before_delete),
+        ])
+        self.assertTrue((backup / "workspace.yaml").is_file())
+        self.assertTrue((other / "workspace.yaml").is_file())
+        self.assertNotIn("Session deleted.", output)
+        self.assertEqual(self._commands("ingest"), [])
+        self.assertNotEqual(self._run_record()["state"], "completed")
+
+    def test_target_missing_before_exit_has_no_choice_or_targeted_report(self):
+        sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        self._session(sid)
+        output = self._checked_tty([
+            ("Select session to resume", "1\n"),
+        ], env=self._env({"FAKE_HIDE_BEFORE_EXIT": "1"}))
+        self.assertNotIn("[K/r/d]:", output)
+        self.assertTrue(Path(self.home, "moved-before-exit", "workspace.yaml").is_file())
+        self.assertEqual(self._commands("ingest"), [])
+        self.assertNotEqual(self._run_record()["state"], "completed")
+
+    def test_conflicting_native_selectors_are_rejected_without_launch(self):
+        a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        directory = Path(self._session(a))
+        workspace = (directory / "workspace.yaml").read_bytes()
+        output = self._checked_tty([
+            ("Select session to resume", "n\n"),
+        ], args=("--resume=" + a, "--continue"))
+        self.assertFalse(Path(self.copilot_log).exists(), output)
+        self.assertEqual((directory / "workspace.yaml").read_bytes(), workspace)
+        self.assertNotIn("[K/r/d]:", output)
+
+    def test_conflicting_selectors_with_menu_and_trust_folder_do_not_launch(self):
+        a, b, a_dir, b_dir = self._two_safety_sessions()
+        original_a = (a_dir / "workspace.yaml").read_bytes()
+        original_b = (b_dir / "workspace.yaml").read_bytes()
+        index = Path(self.sessions_file).read_bytes()
+        conflicts = [
+            ("--trust-folder", "--resume=" + a, "--continue"),
+            ("--session-id", a, "--resume=" + b),
+            ("--session-id", "--continue"),
+            ("--connect=https://example.invalid", "--continue"),
+        ]
+        for args in conflicts:
+            with self.subTest(args=args):
+                output = self._checked_tty([
+                    ("Select session to resume", "1\n"),
+                ], env=self._env({"FAKE_NO_TOUCH": "1"}), args=args)
+                self.assertIn("Conflicting session selectors", output)
+                self.assertFalse(Path(self.copilot_log).exists())
+                self.assertNotIn("[K/r/d]:", output)
+                self.assertEqual((a_dir / "workspace.yaml").read_bytes(), original_a)
+                self.assertEqual((b_dir / "workspace.yaml").read_bytes(), original_b)
+                self.assertEqual(Path(self.sessions_file).read_bytes(), index)
+
+    def test_finish_failure_is_nonblocking_even_when_delete_was_selected(self):
+        sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        directory = Path(self._session(sid))
+        with self._quit_report_gates(fail="finish") as (hooks, _):
+            output = self._checked_tty([
+                ("Select session to resume", "1\n"),
+                ("[K/r/d]:", "d\n"),
+            ], env=self._env(hooks))
+        self.assertIn("simulated finish failure", output)
+        self.assertIn("Session deleted.", output)
+        self.assertFalse(directory.exists())
+
+    def test_report_worker_repeated_kill_preserves_session(self):
+        sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        directory = Path(self._session(sid))
+        with self._quit_report_gates(interrupt_every_finish=True) as (hooks, _):
+            output = self._checked_tty([
+                ("Select session to resume", "1\n"),
+                ("[K/r/d]:", "d\n"),
+            ], env=self._env(hooks))
+        self.assertIn("session reports did not complete", output)
+        self.assertIn("No keep/rename/delete choice was applied", output)
+        self.assertTrue(directory.is_dir())
 
     def test_session_list_aligns_labels_without_changing_index_columns(self):
         ids = ["listed-first", "listed-legacy", "listed-third"]
@@ -3506,8 +4114,9 @@ class TestModelRefreshMenu(BaseHomeTestCase):
         ])
         self.assertEqual(status, 0, out)
         with open(self.copilot_log, encoding="utf-8") as handle:
-            self.assertEqual(without_generated_usage_file(self, json.load(handle), self.home),
-                             ["--model", "auto", "--auto-tier", "balance"])
+            args = without_generated_usage_file(self, json.load(handle), self.home)
+        self.assertEqual(args[:5], ["--model", "auto", "--auto-tier", "balance", "--session-id"])
+        self.assertRegex(args[5], r"^[0-9a-f-]{36}$")
         self.assertEqual(self._calls(), [])
 
     def test_help_never_calls_refresh_or_copilot(self):

@@ -6,6 +6,26 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+## [3.3.1] - 2026-12-10
+
+### Known safety issues
+
+- Session-exit issues listed under 3.1.0 remain open. Do not launch or
+  resume sessions through `copilot-s` until the remaining risks are resolved.
+  See `KNOWN_ISSUES.md` for details.
+- `--trust-folder` combined with `--session-id` may still launch Copilot
+  despite the conflicting options. Do not combine them.
+- If a selected session disappears before its target is bound, the launcher
+  can still attempt to resume it without a verified target.
+- An in-process `/resume` can switch sessions; the exit prompt identifies
+  the launch target, not necessarily the final active session.
+
+### Changed
+
+- Pin the launch session ID instead of choosing a newly discovered session,
+  and revalidate the target before exit actions.
+- Make routing approval prompts more concise while retaining the work scope.
+
 ## [3.3.0] - 2026-12-10
 
 ### Known safety issues — session exit (still open)

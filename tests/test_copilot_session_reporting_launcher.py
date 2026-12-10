@@ -16,9 +16,11 @@ home = pathlib.Path(os.environ["HOME"])
     "env": {k: v for k, v in os.environ.items()
             if k.startswith(("COPILOT_OTEL_", "COPILOT_S_"))}}))
 sid = "wrapper-session"
-for arg in args:
+for index, arg in enumerate(args):
     if arg.startswith("--resume="):
         sid = arg.split("=", 1)[1]
+    if arg == "--session-id" and index + 1 < len(args):
+        sid = args[index + 1]
 directory = home / ".copilot/session-state" / sid
 directory.mkdir(parents=True, exist_ok=True)
 workspace = directory / "workspace.yaml"
@@ -133,7 +135,9 @@ main "$@"
         self.assertEqual(first["args"].count("--usage-output-file"), 1)
         record = self.records()[0]
         self.assertEqual((record["mode"], record["state"]), ("normal", "completed"))
-        self.assertEqual(record["session"]["id"], "wrapper-session")
+        sid = first["args"][first["args"].index("--session-id") + 1]
+        self.assertRegex(sid, r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
+        self.assertEqual(record["session"]["id"], sid)
         self.assertEqual(record["native_usage"]["totalUserRequests"], 1)
         self.assertNotIn("--plugin-dir", first["args"])
         path = first["env"]["COPILOT_OTEL_FILE_EXPORTER_PATH"]
@@ -141,9 +145,9 @@ main "$@"
         self.assertTrue(Path(path).is_file())
 
         self.env["TEST_COPILOT_EXIT"] = "7"
-        self.launch("--name", "Fixture", resume="wrapper-session")
+        self.launch("--name", "Fixture", resume=sid)
         second = self.captured()
-        self.assertEqual(second["args"][0], "--resume=wrapper-session")
+        self.assertEqual(second["args"][0], "--resume=" + sid)
         self.assertNotEqual(second["env"]["COPILOT_OTEL_FILE_EXPORTER_PATH"], path)
         self.assertEqual({r["state"] for r in self.records() if r["mode"] == "normal"},
                          {"completed", "copilot-error"})
