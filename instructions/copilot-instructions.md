@@ -1,3 +1,12 @@
+# Design tool selection
+
+For design tasks, check for and use relevant skills before acting. For
+Figma-to-code work, prefer the official Figma MCP; use figma-console when
+inspecting the currently open file or reviewing a design. For EGYM design
+system work, consult one-brain when relevant. Choose tools based on the
+task, availability, and permissions; if a needed tool or connection is
+unavailable, say so rather than claiming its content was inspected.
+
 # Multi-agent implementation pipeline
 
 This toolkit ships 8 custom agents: `planner`, `discovery`, `coder`,
